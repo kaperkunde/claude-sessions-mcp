@@ -155,15 +155,26 @@ rest.
 `session_status`'s `state`, from the session's record and its newest
 events:
 
-| State              | When                                                                                                                                                        |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `done`             | It is archived.                                                                                                                                             |
-| `needs_answer`     | Its worker is `requires_action` on a question (`AskUserQuestion`) it can read: answer it with `answer_question`.                                            |
-| `needs_permission` | Its worker is `requires_action` on any other permission prompt, or on one it cannot read (then no `pending_…`: answer it on claude.ai/code).                |
-| `stalled`          | Its worker is `running` but its `connection_status` is `disconnected`: the CLI's "lost contact with the cloud environment". Nothing moves until it is back. |
-| `waiting`          | Its newest turn ended (a result or a prompt suggestion is newer than any message): it waits for a message.                                                  |
-| `working`          | A message is newer than the last turn's end.                                                                                                                |
-| `unknown`          | None of these can be told from what it read.                                                                                                                |
+| State              | When                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `done`             | It is archived.                                                                                                                                                                                                                                                                                                                                                     |
+| `needs_answer`     | Its worker is `requires_action` on a question (`AskUserQuestion`): answer it with `answer_question`. If its record carries no prompt, the unanswered request among its newest 500 events is used (a subagent's too); if only its summary names the question, `pending_question` is null and `pending_note` says to read it with `ask_session` or on claude.ai/code. |
+| `needs_permission` | Its worker is `requires_action` on any other permission prompt, or on one it cannot read (then no `pending_…`: answer it on claude.ai/code).                                                                                                                                                                                                                        |
+| `stalled`          | Its worker is `running` but its `connection_status` is `disconnected`: the CLI's "lost contact with the cloud environment". Nothing moves until it is back.                                                                                                                                                                                                         |
+| `waiting`          | Its newest turn ended (a result or a prompt suggestion is newer than any message): it waits for a message.                                                                                                                                                                                                                                                          |
+| `working`          | A message is newer than the last turn's end.                                                                                                                                                                                                                                                                                                                        |
+| `unknown`          | None of these can be told from what it read.                                                                                                                                                                                                                                                                                                                        |
+
+`session_status`'s `recent` also shows the questions a session asked
+(`question`: each question and its option labels), the answers given
+(`answer`), and permission requests and their decisions
+(`permission_request`, `permission_decision`: the tool and a denial's
+message), tied by `request_id`. Never a tool's input or an allow's updated
+input.
+
+An `ask_session` that gets no answer in time returns `answered: false` and a
+`note` saying why it may be (the worker took it up but is slow, its model
+requests are being retried, or it never took it up) and what to do instead.
 
 `get_session` gives `worker_status` and `connection_status` as the API
 says them.

@@ -130,6 +130,8 @@ describe("the state", () => {
       }
     ).pending_action
     pending.request_id = "not an id!"
+    // Its request event is as unreadable as the record's.
+    s.fake.sessions.get(ID)!.events = []
     const status = await s.ok("session_status", { session_id: ID })
     expect(status.state).toBe("needs_permission")
     expect(status.pending_question).toBeNull()
