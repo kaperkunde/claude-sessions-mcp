@@ -11,6 +11,7 @@ import { Credentials } from "../src/credentials.ts"
 import type { Transport } from "../src/egress.ts"
 import { createLogger, type Logger } from "../src/log.ts"
 import { Serial } from "../src/serial.ts"
+import { StartedLog } from "../src/started.ts"
 import { runTool, toolSpecs, type ToolDeps } from "../src/tools.ts"
 import { FakeAnthropic, writeLogin } from "./fake-api.ts"
 
@@ -125,6 +126,7 @@ export function setup(
     logger,
     now: clock.now,
     sleep: clock.sleep,
+    started: new StartedLog(dir, logger),
   }
   const specs = toolSpecs(deps)
   async function call(name: string, args: Record<string, unknown> = {}) {

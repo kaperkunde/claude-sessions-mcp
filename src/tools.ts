@@ -35,6 +35,8 @@ import {
   typeOf,
 } from "./events.ts"
 import type { Logger } from "./log.ts"
+import { withRoutineSessions } from "./routine-sessions.ts"
+import type { StartedLog } from "./started.ts"
 
 /**
  * The tools. Reading: list_sessions, get_session, session_status (newest
@@ -62,6 +64,8 @@ export type ToolDeps = {
    * its own tool set): main.ts and http.ts hand in one Set.
    */
   answered?: Set<string>
+  /** The sessions start_session made, kept in the volume (started.ts). */
+  started?: StartedLog
 }
 
 type Annotations = {
@@ -165,6 +169,15 @@ const Session = z.object({
   status: z.string().describe("active or archived, as the API says."),
   updated_at: z.string().nullable().describe("When it last changed."),
   repo: z.string().nullable().describe("Its GitHub repository, if it has one."),
+})
+
+const ListedSession = Session.extend({
+  routine_id: z
+    .string()
+    .nullable()
+    .describe(
+      "The one-off routine start_session started it through; null for any other session.",
+    ),
 })
 
 function str(value: unknown, max = 200): string | null {
@@ -614,7 +627,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "list_sessions",
     title: "Claude Code cloud sessions",
     description:
-      "List the owner's Claude Code cloud sessions (claude.ai/code), newest first: id, title, status, last change and repository. Archived ones only with include_archived." +
+      "List the owner's Claude Code cloud sessions (claude.ai/code), newest first: id, title, status, last change and repository, and routine_id for one start_session made (it is started through a routine, which the plain sessions list leaves out; claude.ai/code's own list may not show it either, so open its url from start_session or get_session). Archived ones only with include_archived." +
       UNTRUSTED,
     input: z.strictObject({
       limit: z
@@ -629,16 +642,29 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         .default(false)
         .describe("Also list archived sessions. Default false."),
     }),
-    output: z.object({ sessions: z.array(Session).describe("The sessions.") }),
+    output: z.object({
+      sessions: z.array(ListedSession).describe("The sessions."),
+      note: z
+        .string()
+        .nullable()
+        .describe(
+          "What could not be read or was left out (routine-started sessions that may be missing), if anything.",
+        ),
+    }),
     annotations: READ,
     async run(args) {
       const raw = await api.listSessions(args.limit as number)
-      const sessions = raw.map(sessionView)
-      return {
-        sessions: args.include_archived
-          ? sessions
-          : sessions.filter((s) => s.status !== "archived"),
-      }
+      const { sessions: merged, notes } = await withRoutineSessions(
+        api,
+        deps.started,
+        raw,
+        deps.logger,
+      )
+      const sessions = merged
+        .map((m) => ({ ...sessionView(m.raw), routine_id: m.routineId }))
+        .filter((s) => args.include_archived || s.status !== "archived")
+        .slice(0, args.limit as number)
+      return { sessions, note: notes.length ? notes.join(" ") : null }
     },
   }
 
@@ -1019,7 +1045,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "start_session",
     title: "Start a Claude Code cloud session",
     description:
-      "Start a new Claude Code cloud session on a GitHub repository with a task as its first message, with the owner's claude.ai connectors (PCP and the like) attached, in the account's default Anthropic cloud environment (the one marked default, else the one named Default, else the first) or the one environment_id names (list_environments). It is started through a one-off routine, so the answer names it too. It starts working at once, on the owner's plan. Start only what the owner asked for; check list_sessions before trying again after a failure.",
+      "Start a new Claude Code cloud session on a GitHub repository with a task as its first message, with the owner's claude.ai connectors (PCP and the like) attached, in the account's default Anthropic cloud environment (the one marked default, else the one named Default, else the first) or the one environment_id names (list_environments). It is started through a one-off routine, so the answer names it too and gives the session's direct url: claude.ai/code's own list may not show a routine-started session, while list_sessions does (with its routine_id). It starts working at once, on the owner's plan. Start only what the owner asked for; check list_sessions before trying again after a failure.",
     input: z.strictObject({
       repo: z
         .string()
@@ -1174,6 +1200,12 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         notes.push(
           `The session was not seen yet: it appears in list_sessions within a minute (routine ${routineId}).`,
         )
+      if (sessionId !== null)
+        deps.started?.record({
+          routine_id: routineId,
+          session_id: sessionId,
+          created_at: new Date(now()).toISOString(),
+        })
       return {
         session_id: sessionId,
         url: sessionId ? (SESSION_URL(sessionId) ?? null) : null,
