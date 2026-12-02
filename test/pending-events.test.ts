@@ -277,7 +277,10 @@ describe("ask_session that gets no answer", () => {
   it("answers answered: false with a reason when a read runs out of time", async () => {
     const s = setup({
       transport: (fake) => async (request) => {
-        if (request.method === "GET" && request.path.includes("sort_order=asc"))
+        if (
+          request.method === "GET" &&
+          request.path.includes("sort_order=desc")
+        )
           throw new EgressError("api.anthropic.com did not answer in time.")
         return fake.transport(request)
       },
@@ -289,7 +292,7 @@ describe("ask_session that gets no answer", () => {
       timeout_seconds: 40,
     })) as any
     expect(answer.answered).toBe(false)
-    expect(answer.note).toContain("longer timeout_seconds")
+    expect(answer.note).toContain("get_answer")
     expect(answer.note).toContain("slower")
   })
 

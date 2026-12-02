@@ -76,11 +76,12 @@ describe("ask_session in a busy session", () => {
       answered: true,
       answer: "Answer to: status?",
     })
-    const polls = s.fake.requests.filter(
-      (r) => r.method === "GET" && r.path.includes("sort_order=asc"),
+    // Read from the newest end: never forward from the start.
+    const reads = s.fake.requests.filter(
+      (r) => r.method === "GET" && r.path.includes("/events"),
     )
-    expect(polls.length).toBeGreaterThan(0)
-    for (const poll of polls) expect(poll.path).toMatch(/cursor=\d+/)
+    expect(reads.length).toBeGreaterThan(0)
+    for (const read of reads) expect(read.path).toContain("sort_order=desc")
   })
 })
 

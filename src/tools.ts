@@ -46,7 +46,7 @@ import type { StartedLog } from "./started.ts"
  * The tools. Reading: list_sessions, get_session, session_status (newest
  * events, or older ones by cursor), ask_session (a side question, as
  * /btw: answered from the session's context, nothing added to its
- * conversation), list_environments and login_status. Writing:
+ * conversation), get_answer (its answer, by request id), list_environments and login_status. Writing:
  * send_message, interrupt_session, answer_permission, answer_question,
  * start_session, archive_session, unarchive_session, rename_session,
  * login_start and login_finish. Inputs are closed objects with every
@@ -427,6 +427,12 @@ type Progress = {
   retried: boolean
   /** A read of the session's events ran out of time. */
   readSlow: boolean
+  /** The newest MAX_READ_PAGES pages held neither the answer nor the request. */
+  truncated: boolean
+}
+
+function newProgress(): Progress {
+  return { started: false, retried: false, readSlow: false, truncated: false }
 }
 
 function noteProgress(events: ApiEvent[], requestId: string, out: Progress) {
@@ -443,16 +449,60 @@ function noteProgress(events: ApiEvent[], requestId: string, out: Progress) {
   }
 }
 
-/** Why a side question came back unanswered, and what to do instead. */
-function unansweredNote(progress: Progress, seconds: number): string {
-  const why = progress.retried
-    ? "The session took the question up but its model requests were being retried (the model API was slow or refusing), so no answer came."
-    : progress.started
-      ? "The session took the question up but had not answered it in time: a session with a very long context, or many subagents, can need longer."
-      : progress.readSlow
-        ? "Reading the session's events was slower than the time given (a long session has many), so the answer could not be looked for."
-        : "The session did not take the question up in time: its worker may be busy, disconnected or stopped (see session_status)."
-  return `${why} It may still answer later. Try again with a longer timeout_seconds than ${seconds} (up to 120), read session_status for its state and newest events, or send_message to ask in its conversation.`
+/** A side question the service sent, remembered in memory for a while. */
+type PendingAsk = {
+  sessionId: string
+  postedAt: number
+  expiresAt: number
+  progress: Progress
+}
+
+/** How long a side question is remembered (its answer is read from the events anyway). */
+export const PENDING_ASK_TTL_MS = 60 * 60 * 1000
+/** How many side questions are remembered; the oldest go first. */
+export const MAX_PENDING_ASKS = 200
+/** Pages of events (newest first) one look for an answer reads at most. */
+export const MAX_READ_PAGES = 5
+/**
+ * How long a worker that has said nothing about a question is given before
+ * the answer says it may be asleep and offers send_message.
+ */
+export const WAKE_AFTER_MS = 5_000
+/** The default and the largest wait of ask_session, and of get_answer. */
+export const ASK_DEFAULT_SECONDS = 20
+export const ASK_MAX_SECONDS = 120
+export const GET_ANSWER_DEFAULT_SECONDS = 30
+export const GET_ANSWER_MAX_SECONDS = 300
+/** An event this much older than the question cannot hold its answer. */
+const CLOCK_SKEW_MS = 120_000
+
+/** The session's state as the record says it, for a question nobody took up. */
+type WorkerState = { worker?: string; connection?: string }
+
+/** Whether a worker that says nothing is idle or disconnected (asleep). */
+function asleep(state: WorkerState): boolean {
+  return state.connection === "disconnected" || state.worker === "idle"
+}
+
+/** Why a side question is not answered yet, and what to do instead. */
+function unansweredNote(
+  progress: Progress,
+  elapsedMs: number,
+  state: WorkerState,
+): string {
+  const later =
+    "It may still answer: call get_answer with the request_id (it waits up to 300 seconds), read session_status for its state and newest events"
+  if (progress.retried)
+    return `The session took the question up but its model requests were being retried (the model API was slow or refusing), so no answer came. ${later}.`
+  if (progress.started)
+    return `The session took the question up but had not answered it yet: a session with a very long context, or many subagents, can need longer. ${later}.`
+  if (progress.readSlow)
+    return `Reading the session's events was slower than the time given (a long session has many), so the answer could not be looked for. ${later}.`
+  if (progress.truncated)
+    return `Neither the answer nor the question was among the session's newest ${MAX_READ_PAGES * POLL_PAGE} events (a busy session), so it could not be told whether it was taken up. ${later}.`
+  if (elapsedMs >= WAKE_AFTER_MS && asleep(state))
+    return `The session's worker has not taken the question up (worker ${state.worker ?? "unknown"}, connection ${state.connection ?? "unknown"}): it may be asleep. A side question cannot wake it: only a message in its conversation does, and that is visible there, so it is not sent for you. If the owner agrees, send_message wakes it (then get_answer with this request_id). ${later}.`
+  return `The session did not take the question up yet: its worker may be busy, disconnected or stopped (see session_status). ${later}.`
 }
 
 /** The CLI's own refusal codes for a side question, in words. */
@@ -656,11 +706,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     after: string | undefined,
     deadline: number,
   ): Promise<{ response?: Record<string, unknown>; progress: Progress }> {
-    const progress: Progress = {
-      started: false,
-      retried: false,
-      readSlow: false,
-    }
+    const progress = newProgress()
     let cursor = after
     for (;;) {
       for (;;) {
@@ -695,28 +741,13 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     }
   }
 
-  /**
-   * Posts a control request and waits for its answer, all within `ms`:
-   * the deadline is set here, and every request (the newest event, the
-   * POST, each poll) gets only what is left of it.
-   */
-  async function control(
+  /** Posts a control request within the time left until `deadline`. */
+  async function postRequest(
     id: string,
     request: Record<string, unknown>,
-    ms: number,
-  ) {
-    const deadline = now() + ms
+    deadline: number,
+  ): Promise<string> {
     const requestId = randomUUID()
-    let after: string | undefined
-    try {
-      after = await newestSeq(id, deadline)
-    } catch (error) {
-      if (error instanceof EgressError)
-        throw new ToolRefusal(
-          "The sessions API did not answer in time when the session's newest event was read, so nothing was sent. Try again; a session with a very long history can be slow to read.",
-        )
-      throw error
-    }
     await api.postEvents(
       id,
       [
@@ -733,6 +764,31 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       ],
       left(deadline),
     )
+    return requestId
+  }
+
+  /**
+   * Posts a control request and waits for its answer, all within `ms`:
+   * the deadline is set here, and every request (the newest event, the
+   * POST, each poll) gets only what is left of it.
+   */
+  async function control(
+    id: string,
+    request: Record<string, unknown>,
+    ms: number,
+  ) {
+    const deadline = now() + ms
+    let after: string | undefined
+    try {
+      after = await newestSeq(id, deadline)
+    } catch (error) {
+      if (error instanceof EgressError)
+        throw new ToolRefusal(
+          "The sessions API did not answer in time when the session's newest event was read, so nothing was sent. Try again; a session with a very long history can be slow to read.",
+        )
+      throw error
+    }
+    const requestId = await postRequest(id, request, deadline)
     const awaited = await awaitResponse(id, requestId, after, deadline)
     return { requestId, response: awaited.response, progress: awaited.progress }
   }
@@ -937,11 +993,206 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     },
   }
 
+  /** Side questions sent and not yet answered to the caller, newest last. */
+  const pendingAsks = new Map<string, PendingAsk>()
+
+  function prunePending() {
+    const t = now()
+    for (const [key, ask] of pendingAsks)
+      if (ask.expiresAt <= t) pendingAsks.delete(key)
+    while (pendingAsks.size > MAX_PENDING_ASKS) {
+      const oldest = pendingAsks.keys().next().value
+      if (oldest === undefined) break
+      pendingAsks.delete(oldest)
+    }
+  }
+
+  /**
+   * Looks for the answer to `requestId` from the newest end of the events,
+   * at most MAX_READ_PAGES pages, and stops at the first of: the answer, the
+   * request's own event, an event older than the question, the end of the
+   * history, the deadline. A long session's old events are never read.
+   */
+  async function findAnswer(
+    id: string,
+    requestId: string,
+    deadline: number,
+    progress: Progress,
+    postedAt: number | undefined,
+  ): Promise<Record<string, unknown> | undefined> {
+    let cursor: string | undefined
+    for (let page = 0; page < MAX_READ_PAGES; page++) {
+      if (now() >= deadline) return undefined
+      let read
+      try {
+        read = await api.events(id, {
+          order: "desc",
+          limit: POLL_PAGE,
+          ...(cursor !== undefined ? { cursor } : {}),
+          timeoutMs: left(deadline),
+        })
+      } catch (error) {
+        // The request is already in: a read that ran out of the time left
+        // is the wait ending, not a failure of the question.
+        if (error instanceof EgressError) {
+          progress.readSlow = true
+          return undefined
+        }
+        throw error
+      }
+      const response = controlResponse(read.events, requestId)
+      noteProgress(read.events, requestId, progress)
+      if (response) return response
+      const reachedRequest = read.events.some(
+        (e) =>
+          typeOf(e) === "control_request" &&
+          payloadOf(e).request_id === requestId,
+      )
+      const oldest = read.events.at(-1)?.created_at
+      const oldestMs = typeof oldest === "string" ? Date.parse(oldest) : NaN
+      const beforeQuestion =
+        postedAt !== undefined &&
+        Number.isFinite(oldestMs) &&
+        oldestMs < postedAt - CLOCK_SKEW_MS
+      const next = read.nextCursor ?? undefined
+      if (
+        reachedRequest ||
+        beforeQuestion ||
+        !next ||
+        next === cursor ||
+        read.events.length === 0
+      )
+        return undefined
+      cursor = next
+    }
+    progress.truncated = true
+    return undefined
+  }
+
+  /** findAnswer, again every POLL_MS until the deadline. */
+  async function waitForAnswer(
+    id: string,
+    requestId: string,
+    deadline: number,
+    progress: Progress,
+    postedAt: number | undefined,
+  ): Promise<Record<string, unknown> | undefined> {
+    for (;;) {
+      progress.truncated = false
+      const response = await findAnswer(
+        id,
+        requestId,
+        deadline,
+        progress,
+        postedAt,
+      )
+      if (response) return response
+      if (progress.readSlow || now() + POLL_MS > deadline) return undefined
+      await sleep(POLL_MS)
+    }
+  }
+
+  /** The record's worker and connection status, or nothing when unreadable. */
+  async function workerState(id: string): Promise<WorkerState> {
+    try {
+      const record = await api.getSession(id)
+      return {
+        ...(typeof record.worker_status === "string"
+          ? { worker: record.worker_status }
+          : {}),
+        ...(typeof record.connection_status === "string"
+          ? { connection: record.connection_status }
+          : {}),
+      }
+    } catch {
+      return {}
+    }
+  }
+
+  /** The answer of ask_session and get_answer, from what the wait found. */
+  async function sideAnswer(
+    id: string,
+    requestId: string,
+    response: Record<string, unknown> | undefined,
+    progress: Progress,
+    waitedMs: number,
+    elapsedMs: number,
+  ) {
+    const waited = Math.round(waitedMs / 100) / 10
+    const known = pendingAsks.get(requestId)
+    if (known) {
+      known.progress.started ||= progress.started
+      known.progress.retried ||= progress.retried
+    }
+    if (!response) {
+      const merged: Progress = {
+        ...progress,
+        started: progress.started || (known?.progress.started ?? false),
+        retried: progress.retried || (known?.progress.retried ?? false),
+      }
+      const state =
+        !merged.started && !merged.retried && elapsedMs >= WAKE_AFTER_MS
+          ? await workerState(id)
+          : {}
+      return {
+        answered: false,
+        request_id: requestId,
+        waited_seconds: waited,
+        taken_up: merged.started,
+        needs_wake:
+          !merged.started &&
+          !merged.retried &&
+          elapsedMs >= WAKE_AFTER_MS &&
+          asleep(state),
+        note: unansweredNote(merged, elapsedMs, state),
+      }
+    }
+    pendingAsks.delete(requestId)
+    const answer = answerOf(response)
+    if (!answer.ok) throw new ToolRefusal(sideQuestionError(answer.error))
+    return {
+      answered: true,
+      answer: answer.answer,
+      request_id: requestId,
+      waited_seconds: waited,
+      taken_up: true,
+      needs_wake: false,
+      note: syntheticAnswer(response)
+        ? "The session had no answer to give (its own placeholder). Ask again, or use send_message to ask in its conversation."
+        : null,
+    }
+  }
+
+  const SideAnswer = z.object({
+    answered: z.boolean().describe("Whether the answer has come in."),
+    answer: z.string().optional().describe("The session's answer."),
+    request_id: z
+      .string()
+      .describe("The side question's request id, for get_answer."),
+    waited_seconds: z.number().describe("How long this call waited."),
+    taken_up: z
+      .boolean()
+      .describe(
+        "Whether the worker said it took the question up (it is working on it).",
+      ),
+    needs_wake: z
+      .boolean()
+      .describe(
+        "True when the worker has said nothing for a few seconds and its record says it is idle or disconnected: only send_message wakes it, and that message is visible in its conversation, so it is never sent for you.",
+      ),
+    note: z
+      .string()
+      .nullable()
+      .describe(
+        "When not answered yet: why that may be and what to do next; also when the answer was the session's placeholder. Null otherwise.",
+      ),
+  })
+
   const askSession: ToolSpec = {
     name: "ask_session",
     title: "Ask a Claude Code session a side question",
     description:
-      'Ask a Claude Code cloud session a quick side question, as /btw does in the terminal: it answers from its whole context, without tools, and nothing is added to its conversation or its work. The way to ask "what are you up to?". Waits for the answer up to timeout_seconds.' +
+      'Ask a Claude Code cloud session a quick side question, as /btw does in the terminal: it answers from its whole context, without tools, and nothing is added to its conversation or its work. The way to ask "what are you up to?". Sends the question and waits a short while (timeout_seconds, default 20): answered at once if it comes in time; otherwise answered: false with a request_id, and get_answer waits for it as long as needed. A worker that is asleep is not woken.' +
       UNTRUSTED,
     input: z.strictObject({
       session_id: sessionId,
@@ -954,57 +1205,100 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         .number()
         .int()
         .min(5)
-        .max(120)
-        .default(45)
+        .max(ASK_MAX_SECONDS)
+        .default(ASK_DEFAULT_SECONDS)
         .describe(
-          "How long to wait for the answer, 5 to 120 seconds. Default 45.",
+          "How long to wait for the answer before returning the request_id, 5 to 120 seconds. Default 20. Wait longer with get_answer.",
         ),
     }),
-    output: z.object({
-      answered: z.boolean().describe("Whether the answer came in time."),
-      answer: z.string().optional().describe("The session's answer."),
-      request_id: z.string().describe("The side question's request id."),
-      waited_seconds: z.number().describe("How long it took."),
-      note: z
-        .string()
-        .nullable()
-        .describe(
-          "When it was not answered in time: why that may be and what to do instead; also when the answer was the session's placeholder. Null otherwise.",
-        ),
-    }),
+    output: SideAnswer,
     annotations: { ...READ, idempotentHint: false },
     async run(args) {
       const id = requireSession(args.session_id)
       const started = now()
-      const { requestId, response, progress } = await control(
+      const deadline = started + (args.timeout_seconds as number) * 1000
+      const requestId = await postRequest(
         id,
         {
           subtype: "side_question",
           question: args.question as string,
           history: [],
         },
-        (args.timeout_seconds as number) * 1000,
+        deadline,
       )
-      const waited = Math.round((now() - started) / 100) / 10
-      if (!response) {
-        return {
-          answered: false,
-          request_id: requestId,
-          waited_seconds: waited,
-          note: unansweredNote(progress, args.timeout_seconds as number),
-        }
-      }
-      const answer = answerOf(response)
-      if (!answer.ok) throw new ToolRefusal(sideQuestionError(answer.error))
-      return {
-        answered: true,
-        answer: answer.answer,
-        request_id: requestId,
-        waited_seconds: waited,
-        note: syntheticAnswer(response)
-          ? "The session had no answer to give (its own placeholder). Ask again, or use send_message to ask in its conversation."
-          : null,
-      }
+      const progress = newProgress()
+      pendingAsks.set(requestId, {
+        sessionId: id,
+        postedAt: started,
+        expiresAt: started + PENDING_ASK_TTL_MS,
+        progress: newProgress(),
+      })
+      prunePending()
+      const response = await waitForAnswer(
+        id,
+        requestId,
+        deadline,
+        progress,
+        started,
+      )
+      const waitedMs = now() - started
+      return sideAnswer(id, requestId, response, progress, waitedMs, waitedMs)
+    },
+  }
+
+  const getAnswer: ToolSpec = {
+    name: "get_answer",
+    title: "Get a session's answer to a side question",
+    description:
+      "Get the answer to a side question asked with ask_session, by its request_id: waits up to timeout_seconds (at most 300) for it, and answers answered: false with the request's progress (taken up or not) when it is not there yet. Reads the session's newest events only, so it also works after the service restarted." +
+      UNTRUSTED,
+    input: z.strictObject({
+      session_id: sessionId,
+      request_id: z
+        .string()
+        .regex(/^[A-Za-z0-9_-]{8,100}$/)
+        .describe("The request_id ask_session returned."),
+      timeout_seconds: z
+        .number()
+        .int()
+        .min(0)
+        .max(GET_ANSWER_MAX_SECONDS)
+        .default(GET_ANSWER_DEFAULT_SECONDS)
+        .describe(
+          "How long to wait for the answer, 0 (look once) to 300 seconds. Default 30.",
+        ),
+    }),
+    output: SideAnswer,
+    annotations: READ,
+    async run(args) {
+      const id = requireSession(args.session_id)
+      const requestId = args.request_id as string
+      prunePending()
+      const known = pendingAsks.get(requestId)
+      if (known && known.sessionId !== id)
+        throw new ToolRefusal(
+          "That request_id was asked of another session: use the session_id ask_session was given.",
+        )
+      const started = now()
+      const deadline = started + (args.timeout_seconds as number) * 1000
+      const progress = newProgress()
+      const response = await waitForAnswer(
+        id,
+        requestId,
+        // A look at once still gets a second to read.
+        Math.max(deadline, started + 1000),
+        progress,
+        known?.postedAt,
+      )
+      const waitedMs = now() - started
+      return sideAnswer(
+        id,
+        requestId,
+        response,
+        progress,
+        waitedMs,
+        known ? now() - known.postedAt : waitedMs,
+      )
     },
   }
 
@@ -1932,6 +2226,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     getSession,
     sessionStatus,
     askSession,
+    getAnswer,
     listEnvironments,
     sendMessage,
     interruptSession,
