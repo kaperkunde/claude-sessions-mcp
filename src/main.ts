@@ -8,6 +8,7 @@ import { httpsTransport } from "./egress.ts"
 import { createMcpHttpServer } from "./http.ts"
 import { createLogger } from "./log.ts"
 import { Serial } from "./serial.ts"
+import { StartedLog } from "./started.ts"
 
 /**
  * Starts the service: reads the environment, checks the CLI's config
@@ -60,7 +61,13 @@ if (!config.authToken) {
 
 const server = createMcpHttpServer(
   config,
-  { api, cli, credentials, logger },
+  {
+    api,
+    cli,
+    credentials,
+    logger,
+    started: new StartedLog(config.configDir, logger),
+  },
   logger,
 )
 

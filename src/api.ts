@@ -342,7 +342,7 @@ export class SessionsApi {
     environmentId: string
     connections?: { connector_uuid: string; name: string; url: string }[]
   }): Promise<string> {
-    const title = input.task.replace(/\s+/g, " ").trim().slice(0, 75)
+    const title = routineName(input.task)
     const { data } = await this.createCall("/v1/code/triggers", {
       name: title,
       job_config: {
@@ -419,6 +419,58 @@ export class SessionsApi {
     return objects((data as { data?: unknown }).data)
       .map((r) => sessionIdIn(r))
       .filter((id): id is string => id !== null)
+  }
+
+  /**
+   * The account's routines, enabled or not, a page of at most 100 at a
+   * time and at most `maxPages` pages: id, name, and when it was made if
+   * the row says. `truncated` when more were left. `GET /v1/code/triggers`
+   * is the one the CLI lists routines with (it sends `enabled=true`);
+   * leaving `enabled` out to get the disabled ones too is not something
+   * the CLI does, so that is unverified.
+   */
+  async listRoutines(maxPages: number): Promise<{
+    routines: { id: string; name: string; createdAt: string | null }[]
+    truncated: boolean
+  }> {
+    const routines: { id: string; name: string; createdAt: string | null }[] =
+      []
+    let cursor: string | undefined
+    for (let page = 0; page < maxPages; page++) {
+      const query = `limit=100${cursor === undefined ? "" : `&cursor=${encodeURIComponent(cursor)}`}`
+      const { data } = await this.call(
+        "GET",
+        `/v1/code/triggers?${query}`,
+        undefined,
+        { beta: TRIGGERS_BETA },
+      )
+      for (const row of objects((data as { data?: unknown }).data)) {
+        if (typeof row.id !== "string" || !ROUTINE_ID.test(row.id)) continue
+        routines.push({
+          id: row.id,
+          name: typeof row.name === "string" ? row.name : "",
+          createdAt: typeof row.created_at === "string" ? row.created_at : null,
+        })
+      }
+      const next = (data as { next_cursor?: unknown }).next_cursor
+      if (typeof next !== "string" || !CURSOR.test(next))
+        return { routines, truncated: false }
+      cursor = next
+    }
+    return { routines, truncated: true }
+  }
+
+  /** The session records a routine started, as the sessions list gives them. */
+  async routineSessionRecords(
+    routineId: string,
+  ): Promise<Record<string, unknown>[]> {
+    const { data } = await this.call(
+      "GET",
+      `/v1/code/sessions?trigger_id=${routineId}&limit=5`,
+      undefined,
+      { beta: TRIGGERS_BETA },
+    )
+    return objects((data as { data?: unknown }).data)
   }
 
   /** Turns a routine off, so it shows as done. It is never deleted: that deletes its sessions. */
@@ -583,4 +635,15 @@ export function sessionRecord(data: unknown): Record<string, unknown> {
   return inner && typeof inner === "object" && !Array.isArray(inner)
     ? (inner as Record<string, unknown>)
     : {}
+}
+
+/**
+ * What every routine start_session makes starts its name with, so that
+ * list_sessions can find them again among the account's routines.
+ */
+export const ROUTINE_MARK = "[sessions-mcp] "
+
+/** A routine's name: the mark, then the task's first words. */
+export function routineName(task: string): string {
+  return (ROUTINE_MARK + task.replace(/\s+/g, " ").trim()).slice(0, 75)
 }

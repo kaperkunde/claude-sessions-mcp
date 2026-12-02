@@ -42,7 +42,7 @@ describe("start_session", () => {
       message: { role: "user", content: task },
     })
     expect(body.job_config.ccr.events[0]!.data.uuid).toMatch(/^[0-9a-f-]{36}$/)
-    expect(body.name).toBe(task.slice(0, 75))
+    expect(body.name).toBe(`[sessions-mcp] ${task}`.slice(0, 75))
     expect(answer).toEqual({
       session_id: expect.stringMatching(/^cse_run\d+$/),
       url: `https://claude.ai/code/${answer.session_id}`,

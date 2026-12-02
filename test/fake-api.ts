@@ -114,6 +114,14 @@ export class FakeAnthropic {
   runNamesSession = true
   /** Running a routine answers this status instead (the session still starts). */
   runFailure: number | undefined
+  /** Sessions a routine started: the plain list leaves them out, as the API does. */
+  hiddenFromList = new Set<string>()
+  /** Listing routines answers this status instead. */
+  routineListFailure: number | undefined
+  /** Routines whose sessions cannot be looked up: status by routine id. */
+  routineLookupFailures = new Map<string, number>()
+  /** Routines per page of the routine list. */
+  routinePageSize = 100
   /** Updating a routine answers this status. */
   updateFailure: number | undefined
   /** Updates a routine received: [id, body]. */
@@ -282,14 +290,20 @@ export class FakeAnthropic {
       if (this.forbidList) return error(403, "missing scope")
       const trigger = url.searchParams.get("trigger_id")
       if (trigger !== null) {
+        const failure = this.routineLookupFailures.get(trigger)
+        if (failure) return error(failure, "lookup")
         const run = this.routineRuns.get(trigger)
         if (!run || ++run.polls <= this.runLagPolls)
           return json(200, { data: [], has_more: false })
-        return json(200, { data: [{ id: run.id }], has_more: false })
+        return json(200, {
+          data: [this.sessions.get(run.id)?.record ?? { id: run.id }],
+          has_more: false,
+        })
       }
       const limit = Number(url.searchParams.get("limit") ?? "20")
       const data = [...this.sessions.values()]
         .map((s) => s.record)
+        .filter((r) => !this.hiddenFromList.has(r.id as string))
         .slice(0, limit)
       return json(200, { data, has_more: false })
     }
@@ -464,6 +478,27 @@ export class FakeAnthropic {
   private triggers(request: OutgoingRequest, url: URL): IncomingResponse {
     const parts = url.pathname.split("/").filter(Boolean) // v1 code triggers [id] [run]
     const body = JSON.parse(request.body ?? "{}") as Record<string, any>
+    if (parts.length === 3 && request.method === "GET") {
+      if (this.routineListFailure)
+        return error(this.routineListFailure, "routines")
+      const size = Math.min(
+        Number(url.searchParams.get("limit") ?? "20"),
+        this.routinePageSize,
+      )
+      const start = Number(url.searchParams.get("cursor") ?? "0")
+      const rows = this.routines.slice(start, start + size).map((r) => ({
+        id: r.id,
+        name: r.name,
+        enabled: r.enabled ?? true,
+        created_at: r.created_at,
+      }))
+      const more = start + size < this.routines.length
+      return json(200, {
+        data: rows,
+        has_more: more,
+        next_cursor: more ? String(start + size) : null,
+      })
+    }
     if (parts.length === 3) {
       if (request.method !== "POST") return error(405, "method")
       if (this.createFailure)
@@ -503,7 +538,12 @@ export class FakeAnthropic {
         )
           return error(400, "mcp_connections")
       const id = `trig_${String(this.seq++).padStart(6, "0")}`
-      this.routines.push({ ...body, id })
+      this.routines.push({
+        ...body,
+        id,
+        enabled: true,
+        created_at: new Date(this.now()).toISOString(),
+      })
       return json(200, { id, name: body.name, enabled: true })
     }
     const id = parts[3]!
@@ -520,6 +560,7 @@ export class FakeAnthropic {
     }
     if (parts.length === 4 && request.method === "POST") {
       this.routineUpdates.push([id, body])
+      if (!this.updateFailure) routine.enabled = body.enabled
       if (this.updateFailure) return error(this.updateFailure, "update")
       return json(200, { id, enabled: body.enabled })
     }
@@ -530,8 +571,11 @@ export class FakeAnthropic {
     const ccr = routine.job_config.ccr
     const id = `cse_run${String(this.seq++).padStart(8, "0")}`
     const event = ccr.events[0].data
+    this.hiddenFromList.add(id)
     this.addSession(id, {
       title: routine.name,
+      created_at: new Date(this.now()).toISOString(),
+      updated_at: new Date(this.now()).toISOString(),
       environment_id: ccr.environment_id ?? ccr.self_hosted_runner_pool_id,
       config: { sources: ccr.session_context.sources },
     })

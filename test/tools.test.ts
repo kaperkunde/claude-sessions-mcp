@@ -93,11 +93,15 @@ describe("the tools", () => {
         status: "active",
         updated_at: "2026-11-18T17:00:00Z",
         repo: "kaperkunde/pcp",
+        routine_id: null,
       },
     ])
+    expect(answer.note).toBeNull()
     const all = await s.ok("list_sessions", { include_archived: true })
     expect(all.sessions).toHaveLength(2)
-    const request = s.fake.requests.at(-1)!
+    const request = s.fake.requests.find((r) =>
+      r.path.startsWith("/v1/code/sessions?limit="),
+    )!
     expect(request).toMatchObject({
       host: "api",
       method: "GET",
