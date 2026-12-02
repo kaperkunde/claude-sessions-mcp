@@ -20,11 +20,28 @@ export const MAX_ANSWER_CHARS = 8000
 export type Item = {
   seq?: number
   at?: string
-  kind: "assistant" | "user" | "result"
+  kind:
+    | "assistant"
+    | "user"
+    | "result"
+    | "question"
+    | "answer"
+    | "permission_request"
+    | "permission_decision"
   text?: string
   tools?: string[]
   /** For a result: success, error_max_turns, … */
   outcome?: string
+  /** For a prompt and its answer: the request id that ties them. */
+  request_id?: string
+  /** For a prompt or decision: the tool asked about. */
+  tool?: string
+  /** For a decision or an answer: allow or deny. */
+  decision?: "allow" | "deny"
+  /** For a question: what it asks. */
+  questions?: { question: string; header?: string; options: string[] }[]
+  /** For an answer: the answer given to each question. */
+  answers?: { question: string; answer: string }[]
 }
 
 export type State =
@@ -183,7 +200,10 @@ export function stateOf(
     // question only when it can be shown as one, else (one it cannot read
     // included) needs_permission, as before questions were told apart.
     const action = pendingAction(session)
-    return action && isQuestion(action) ? "needs_answer" : "needs_permission"
+    if (action) return isQuestion(action) ? "needs_answer" : "needs_permission"
+    // No readable prompt on the record: its own summary may still say it
+    // is a question ("Waiting on permission: AskUserQuestion").
+    return summaryNamesQuestion(session) ? "needs_answer" : "needs_permission"
   }
   if (
     session.worker_status === "running" &&
@@ -203,12 +223,121 @@ export function stateOf(
 }
 
 export function summarise(newestFirst: ApiEvent[]): Item[] {
+  // The tool each prompt was for, so its answer can be told apart: an
+  // answer is shown for the question tool, a decision for any other.
+  const toolOf = new Map<string, string>()
+  for (const event of newestFirst) {
+    if (typeOf(event) !== "control_request") continue
+    const payload = payloadOf(event)
+    const request = obj(payload.request)
+    if (
+      request?.subtype === "can_use_tool" &&
+      typeof payload.request_id === "string" &&
+      typeof request.tool_name === "string"
+    )
+      toolOf.set(payload.request_id, request.tool_name)
+  }
   const items: Item[] = []
   for (const event of newestFirst) {
-    const item = itemOf(event)
+    const item = itemOf(event) ?? promptItemOf(event, toolOf)
     if (item) items.push(item)
   }
   return items
+}
+
+const MAX_SHOWN_QUESTIONS = 4
+const MAX_SHOWN_OPTIONS = 12
+
+function shortText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined
+  return redact(clean(value.trim(), max))
+}
+
+/**
+ * A prompt, or the answer to one, as an item: what a session asked its
+ * person (AskUserQuestion: its questions and option labels), the answer
+ * given (the labels or words), and for any other tool only that it asked
+ * and what was decided, with a denial's message. A permission's tool
+ * input and an allow's updated input are never shown.
+ */
+function promptItemOf(
+  event: ApiEvent,
+  toolOf: Map<string, string>,
+): Item | undefined {
+  const type = typeOf(event)
+  const payload = payloadOf(event)
+  if (type === "control_request") {
+    const request = obj(payload.request)
+    if (request?.subtype !== "can_use_tool") return undefined
+    const requestId = payload.request_id
+    const tool = shortText(request.tool_name, 80)
+    if (typeof requestId !== "string" || !tool) return undefined
+    if (tool !== QUESTION_TOOL)
+      return {
+        ...meta(event),
+        kind: "permission_request",
+        request_id: requestId,
+        tool,
+      }
+    const raw = obj(request.input)?.questions
+    const questions = (Array.isArray(raw) ? raw : [])
+      .slice(0, MAX_SHOWN_QUESTIONS)
+      .map(obj)
+      .flatMap((q) => {
+        const question = shortText(q?.question, 400)
+        if (!q || !question) return []
+        const header = shortText(q.header, 80)
+        const options = (Array.isArray(q.options) ? q.options : [])
+          .slice(0, MAX_SHOWN_OPTIONS)
+          .map((o) => shortText(obj(o)?.label, 120))
+          .filter((label): label is string => label !== undefined)
+        return [{ question, ...(header ? { header } : {}), options }]
+      })
+    return {
+      ...meta(event),
+      kind: "question",
+      request_id: requestId,
+      tool,
+      questions,
+    }
+  }
+  if (type === "control_response") {
+    const response = obj(payload.response) ?? payload
+    const requestId = response.request_id ?? payload.request_id
+    if (typeof requestId !== "string") return undefined
+    // Only an answer to a prompt: a side question's or an interrupt's
+    // response carries no behavior.
+    const inner = obj(response.response)
+    const behavior = inner?.behavior
+    if (behavior !== "allow" && behavior !== "deny") return undefined
+    const tool = toolOf.get(requestId)
+    const base = {
+      ...meta(event),
+      request_id: requestId,
+      decision: behavior as "allow" | "deny",
+      ...(tool ? { tool: clean(tool, 80) } : {}),
+    }
+    const given = obj(obj(inner?.updatedInput)?.answers)
+    if (
+      behavior === "allow" &&
+      given &&
+      (tool === undefined || tool === QUESTION_TOOL)
+    ) {
+      const answers = Object.entries(given).flatMap(([question, answer]) => {
+        const q = shortText(question, 400)
+        const a = shortText(answer, 1000)
+        return q && a ? [{ question: q, answer: a }] : []
+      })
+      return { ...base, kind: "answer", answers: answers.slice(0, 20) }
+    }
+    const message = shortText(inner?.message, 600)
+    return {
+      ...base,
+      kind: tool === QUESTION_TOOL ? "answer" : "permission_decision",
+      ...(message ? { text: message } : {}),
+    }
+  }
+  return undefined
 }
 
 /** The control_response to request `id` among the events, if there. */
@@ -325,7 +454,10 @@ function pendingCandidates(
         .map(obj)
         .filter((o): o is Record<string, unknown> => o !== undefined)
     : []
-  return single ? [single, ...many] : many
+  // The worker's own report of what it waits on, beside the metadata.
+  const details = obj(session.requires_action_details)
+  const rest = single ? [single, ...many] : many
+  return details ? [...rest, details] : rest
 }
 
 function usableAction(
@@ -363,6 +495,92 @@ export function pendingAction(
     if (action) return action
   }
   return undefined
+}
+
+/** The session's own summary line (its status detail or task summary). */
+function summaryOf(session: Record<string, unknown>): string {
+  const metadata = obj(session.external_metadata)
+  const detail = obj(metadata?.post_turn_summary)?.status_detail
+  const parts = [detail, metadata?.task_summary]
+  return parts.filter((p): p is string => typeof p === "string").join("\n")
+}
+
+/**
+ * Whether a session waiting on the owner says in its summary that it is
+ * the question tool it waits on, though no prompt could be read.
+ */
+export function summaryNamesQuestion(
+  session: Record<string, unknown>,
+): boolean {
+  if (session.worker_status !== "requires_action") return false
+  return summaryOf(session).includes(QUESTION_TOOL)
+}
+
+/**
+ * What to say when a session waits on a question that could not be read:
+ * where the owner or an assistant can read it instead.
+ */
+export const UNREAD_QUESTION_NOTE =
+  "The session waits on a question (AskUserQuestion), but its questions could not be read from the session's record or its events. Read them with ask_session (a side question: what is the question you are waiting on, with its options?), or open the session's address on claude.ai/code. answer_question needs the question's request id, so it cannot answer this one from here."
+
+/**
+ * The newest prompt the events show unanswered: a `can_use_tool`
+ * control_request (the session's own, or a subagent's: both wait on the
+ * owner) with no control_response or cancel after it. Newest first.
+ */
+export function pendingFromEvents(
+  newestFirst: ApiEvent[],
+): PendingAction | undefined {
+  const resolved = new Set<string>()
+  for (const event of newestFirst) {
+    const type = typeOf(event)
+    const payload = payloadOf(event)
+    if (type === "control_response") {
+      const response = obj(payload.response)
+      const id = response?.request_id ?? payload.request_id
+      if (typeof id === "string") resolved.add(id)
+    } else if (type === "control_cancel_request") {
+      if (typeof payload.request_id === "string")
+        resolved.add(payload.request_id)
+    } else if (type === "control_request") {
+      const request = obj(payload.request)
+      const id = payload.request_id
+      if (request?.subtype !== "can_use_tool" || typeof id !== "string")
+        continue
+      if (resolved.has(id)) continue
+      const action = usableAction({
+        request_id: id,
+        tool_use_id: request.tool_use_id,
+        tool_name: request.tool_name,
+        display_tool_name: request.display_name ?? request.tool_name,
+        action_description: request.description,
+        input: request.input,
+      })
+      if (action) return action
+    }
+  }
+  return undefined
+}
+
+/** The record with `action` as its pending prompt. */
+export function withPendingAction(
+  session: Record<string, unknown>,
+  action: PendingAction,
+): Record<string, unknown> {
+  return {
+    ...session,
+    external_metadata: {
+      ...obj(session.external_metadata),
+      pending_action: {
+        request_id: action.requestId,
+        tool_name: action.toolName,
+        display_tool_name: action.tool,
+        tool_use_id: action.toolUseId,
+        action_description: action.description,
+        input: action.input,
+      },
+    },
+  }
 }
 
 /**

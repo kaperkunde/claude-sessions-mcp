@@ -56,6 +56,7 @@ describe("get_session", () => {
       model: "claude-opus-5-5",
       summary: "Fixing gate tests",
       url: `https://claude.ai/code/${ID}`,
+      pending_note: null,
       pending_permission: null,
       pending_question: null,
     })

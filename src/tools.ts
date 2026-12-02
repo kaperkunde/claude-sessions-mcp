@@ -23,6 +23,10 @@ import {
   MAX_ANSWER_TOTAL_CHARS,
   payloadOf,
   pendingAction,
+  pendingFromEvents,
+  summaryNamesQuestion,
+  UNREAD_QUESTION_NOTE,
+  withPendingAction,
   unreadablePromptShape,
   permissionView,
   questionAnswers,
@@ -415,8 +419,60 @@ function requireSession(value: unknown): string {
   return id
 }
 
+/** What a side question's request showed while it was waited for. */
+type Progress = {
+  /** The worker said it took the request up (control_request_progress). */
+  started: boolean
+  /** The worker said it was retrying the model API. */
+  retried: boolean
+  /** A read of the session's events ran out of time. */
+  readSlow: boolean
+}
+
+function noteProgress(events: ApiEvent[], requestId: string, out: Progress) {
+  for (const event of events) {
+    if (typeOf(event) !== "system") continue
+    const payload = payloadOf(event)
+    if (
+      payload.subtype !== "control_request_progress" ||
+      payload.request_id !== requestId
+    )
+      continue
+    if (payload.status === "started") out.started = true
+    if (payload.status === "api_retry") out.retried = true
+  }
+}
+
+/** Why a side question came back unanswered, and what to do instead. */
+function unansweredNote(progress: Progress, seconds: number): string {
+  const why = progress.retried
+    ? "The session took the question up but its model requests were being retried (the model API was slow or refusing), so no answer came."
+    : progress.started
+      ? "The session took the question up but had not answered it in time: a session with a very long context, or many subagents, can need longer."
+      : progress.readSlow
+        ? "Reading the session's events was slower than the time given (a long session has many), so the answer could not be looked for."
+        : "The session did not take the question up in time: its worker may be busy, disconnected or stopped (see session_status)."
+  return `${why} It may still answer later. Try again with a longer timeout_seconds than ${seconds} (up to 120), read session_status for its state and newest events, or send_message to ask in its conversation.`
+}
+
+/** The CLI's own refusal codes for a side question, in words. */
+function sideQuestionError(error: string): string {
+  return /side_question_busy|busy/i.test(error)
+    ? `${error} The session is already running as many side questions as it may: ask again when one has ended.`
+    : error
+}
+
+/** Whether the answer is the CLI's placeholder (`synthetic`). */
+function syntheticAnswer(response: Record<string, unknown>): boolean {
+  const inner = (response.response ?? response) as Record<string, unknown>
+  return inner !== null && typeof inner === "object" && inner.synthetic === true
+}
+
 /** How many answered prompts are remembered. */
 export const MAX_ANSWERED = 1000
+
+/** How many events back a prompt missing from the record is looked for. */
+export const PENDING_SCAN_EVENTS = 500
 
 export function toolSpecs(deps: ToolDeps): ToolSpec[] {
   const { api, cli, credentials } = deps
@@ -428,12 +484,56 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
 
   /**
+   * The record, with the prompt it waits on found when it does not carry
+   * it: a worker `requires_action` whose record names no readable prompt
+   * (a question from a subagent, a slimmed card) still has its unanswered
+   * can_use_tool request among its newest events, read back up to
+   * PENDING_SCAN_EVENTS of them.
+   */
+  async function withPending(
+    id: string,
+    session: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (session.worker_status !== "requires_action" || pendingAction(session))
+      return session
+    try {
+      let cursor: string | undefined
+      let scanned = 0
+      while (scanned < PENDING_SCAN_EVENTS) {
+        const page = await api.events(id, {
+          order: "desc",
+          limit: POLL_PAGE,
+          ...(cursor !== undefined ? { cursor } : {}),
+        })
+        const found = pendingFromEvents(page.events)
+        if (found) return withPendingAction(session, found)
+        scanned += page.events.length
+        if (!page.nextCursor || page.events.length === 0) break
+        cursor = page.nextCursor
+      }
+    } catch (error) {
+      deps.logger.warn("pending_scan_failed", {
+        session: id,
+        error: error instanceof Error ? error.name : "error",
+      })
+    }
+    return session
+  }
+
+  /**
    * The prompt a session waits on: a permission prompt shown with the
    * input an allow sends, or a question prompt with its questions; never
    * both.
    */
   async function prompt(id: string, session: Record<string, unknown>) {
     const action: PendingAction | undefined = pendingAction(session)
+    if (!action && summaryNamesQuestion(session)) {
+      return {
+        pending_permission: null,
+        pending_question: null,
+        pending_note: UNREAD_QUESTION_NOTE,
+      }
+    }
     if (!action) {
       // Waiting on the owner with a prompt that cannot be read: say once per
       // session what shape the record has (key names only, never values).
@@ -447,17 +547,23 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
           action_keys: shape.action,
         })
       }
-      return { pending_permission: null, pending_question: null }
+      return {
+        pending_permission: null,
+        pending_question: null,
+        pending_note: null,
+      }
     }
     const input = action.input ?? (await requestInput(id, action.requestId))
     return isQuestion(action)
       ? {
           pending_permission: null,
           pending_question: questionView(action, input),
+          pending_note: null,
         }
       : {
           pending_permission: permissionView(action, input),
           pending_question: null,
+          pending_note: null,
         }
   }
 
@@ -549,25 +655,42 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     requestId: string,
     after: string | undefined,
     deadline: number,
-  ) {
+  ): Promise<{ response?: Record<string, unknown>; progress: Progress }> {
+    const progress: Progress = {
+      started: false,
+      retried: false,
+      readSlow: false,
+    }
     let cursor = after
     for (;;) {
       for (;;) {
-        if (now() >= deadline) return undefined
-        const page = await api.events(id, {
-          order: "asc",
-          limit: POLL_PAGE,
-          ...(cursor !== undefined ? { cursor } : {}),
-          timeoutMs: left(deadline),
-        })
+        if (now() >= deadline) return { progress }
+        let page
+        try {
+          page = await api.events(id, {
+            order: "asc",
+            limit: POLL_PAGE,
+            ...(cursor !== undefined ? { cursor } : {}),
+            timeoutMs: left(deadline),
+          })
+        } catch (error) {
+          // The request is already in: a read that ran out of the time left
+          // is the wait ending, not a failure of the question.
+          if (error instanceof EgressError) {
+            progress.readSlow = true
+            return { progress }
+          }
+          throw error
+        }
         const response = controlResponse(page.events, requestId)
-        if (response) return response
+        noteProgress(page.events, requestId, progress)
+        if (response) return { response, progress }
         const next = lastSeq(page.events) ?? page.nextCursor ?? undefined
         const moved = next !== undefined && next !== cursor
         if (moved) cursor = next
         if (!page.nextCursor || !moved) break
       }
-      if (now() + POLL_MS > deadline) return undefined
+      if (now() + POLL_MS > deadline) return { progress }
       await sleep(POLL_MS)
     }
   }
@@ -584,7 +707,16 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
   ) {
     const deadline = now() + ms
     const requestId = randomUUID()
-    const after = await newestSeq(id, deadline)
+    let after: string | undefined
+    try {
+      after = await newestSeq(id, deadline)
+    } catch (error) {
+      if (error instanceof EgressError)
+        throw new ToolRefusal(
+          "The sessions API did not answer in time when the session's newest event was read, so nothing was sent. Try again; a session with a very long history can be slow to read.",
+        )
+      throw error
+    }
     await api.postEvents(
       id,
       [
@@ -601,10 +733,8 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       ],
       left(deadline),
     )
-    return {
-      requestId,
-      response: await awaitResponse(id, requestId, after, deadline),
-    }
+    const awaited = await awaitResponse(id, requestId, after, deadline)
+    return { requestId, response: awaited.response, progress: awaited.progress }
   }
 
   async function interrupt(id: string): Promise<boolean> {
@@ -702,8 +832,51 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
             seq: z.number().optional().describe("The event's sequence number."),
             at: z.string().optional().describe("When."),
             kind: z
-              .enum(["assistant", "user", "result"])
-              .describe("Who: the assistant, a person, or a turn's end."),
+              .enum([
+                "assistant",
+                "user",
+                "result",
+                "question",
+                "answer",
+                "permission_request",
+                "permission_decision",
+              ])
+              .describe(
+                "What: the assistant, a person, a turn's end, a question the session asked its person (question) and the answer given (answer), or a permission request and its decision.",
+              ),
+            request_id: z
+              .string()
+              .optional()
+              .describe("A prompt's id, tying it to its answer or decision."),
+            tool: z
+              .string()
+              .optional()
+              .describe("The tool a prompt or decision was about."),
+            decision: z
+              .enum(["allow", "deny"])
+              .optional()
+              .describe("An answer's or decision's outcome."),
+            questions: z
+              .array(
+                z.object({
+                  question: z.string().describe("The question as asked."),
+                  header: z.string().optional().describe("Its heading."),
+                  options: z.array(z.string()).describe("Its option labels."),
+                }),
+              )
+              .optional()
+              .describe("A question's questions."),
+            answers: z
+              .array(
+                z.object({
+                  question: z.string().describe("The question answered."),
+                  answer: z
+                    .string()
+                    .describe("The chosen labels, or the owner's own words."),
+                }),
+              )
+              .optional()
+              .describe("The answers given to a question."),
             text: z.string().optional().describe("Its text, cut short."),
             tools: z
               .array(z.string())
@@ -728,6 +901,12 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       pending_question: PendingQuestionView.nullable().describe(
         "The questions it waits on the owner to answer, if any: answer them with answer_question.",
       ),
+      pending_note: z
+        .string()
+        .nullable()
+        .describe(
+          "Set when the session waits on a question (state needs_answer) whose questions could not be read: how to read them. Null otherwise.",
+        ),
     }),
     annotations: READ,
     async run(args) {
@@ -735,7 +914,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       const cursor = args.cursor as string | undefined
       if (cursor !== undefined && !CURSOR.test(cursor))
         throw new ToolRefusal("cursor is a next_cursor from session_status.")
-      const [session, page, newest] = await Promise.all([
+      const [record, page, newest] = await Promise.all([
         api.getSession(id),
         api.events(id, {
           order: "desc",
@@ -747,8 +926,9 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
           ? Promise.resolve(undefined)
           : api.newestEvents(id, 20),
       ])
+      const session = await withPending(id, record)
       return {
-        session: sessionView({ id, ...session }),
+        session: sessionView({ id, ...record }),
         state: stateOf(newest ?? page.events, session),
         recent: summarise(page.events),
         next_cursor: page.nextCursor,
@@ -785,12 +965,18 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       answer: z.string().optional().describe("The session's answer."),
       request_id: z.string().describe("The side question's request id."),
       waited_seconds: z.number().describe("How long it took."),
+      note: z
+        .string()
+        .nullable()
+        .describe(
+          "When it was not answered in time: why that may be and what to do instead; also when the answer was the session's placeholder. Null otherwise.",
+        ),
     }),
     annotations: { ...READ, idempotentHint: false },
     async run(args) {
       const id = requireSession(args.session_id)
       const started = now()
-      const { requestId, response } = await control(
+      const { requestId, response, progress } = await control(
         id,
         {
           subtype: "side_question",
@@ -805,15 +991,19 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
           answered: false,
           request_id: requestId,
           waited_seconds: waited,
+          note: unansweredNote(progress, args.timeout_seconds as number),
         }
       }
       const answer = answerOf(response)
-      if (!answer.ok) throw new ToolRefusal(answer.error)
+      if (!answer.ok) throw new ToolRefusal(sideQuestionError(answer.error))
       return {
         answered: true,
         answer: answer.answer,
         request_id: requestId,
         waited_seconds: waited,
+        note: syntheticAnswer(response)
+          ? "The session had no answer to give (its own placeholder). Ask again, or use send_message to ask in its conversation."
+          : null,
       }
     },
   }
@@ -1256,6 +1446,12 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         pending_question: PendingQuestionView.nullable().describe(
           "The questions it waits on the owner to answer, if any.",
         ),
+        pending_note: z
+          .string()
+          .nullable()
+          .describe(
+            "Set when the session waits on a question (state needs_answer) whose questions could not be read: how to read them. Null otherwise.",
+          ),
       }),
     }),
     annotations: READ,
@@ -1265,7 +1461,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       return {
         session: {
           ...sessionDetail({ id, ...raw }),
-          ...(await prompt(id, raw)),
+          ...(await prompt(id, await withPending(id, raw))),
         },
       }
     },
@@ -1336,7 +1532,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     async run(args) {
       const id = requireSession(args.session_id)
       return answerOnce(id, String(args.request_id), async () => {
-        const session = await api.getSession(id)
+        const session = await withPending(id, await api.getSession(id))
         const action = pendingAction(session)
         if (!action || action.requestId !== args.request_id) {
           throw new ToolRefusal(
@@ -1463,7 +1659,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     async run(args) {
       const id = requireSession(args.session_id)
       return answerOnce(id, String(args.request_id), async () => {
-        const session = await api.getSession(id)
+        const session = await withPending(id, await api.getSession(id))
         const action = pendingAction(session)
         if (!action || action.requestId !== args.request_id) {
           throw new ToolRefusal(
