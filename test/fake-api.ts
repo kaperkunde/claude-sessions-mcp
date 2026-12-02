@@ -48,6 +48,12 @@ type FakeSession = {
   polls: number
   /** Events the session writes right after it answers (a busy session). */
   noiseAfterAnswer: number
+  /**
+   * An idle, disconnected worker: control requests wait, taken up only once
+   * a user event (a message) wakes it.
+   */
+  asleep?: boolean
+  held: { due: number; requestId: string; response: unknown }[]
 }
 
 function json(status: number, body: unknown): IncomingResponse {
@@ -145,7 +151,11 @@ export class FakeAnthropic {
     options: Partial<
       Pick<
         FakeSession,
-        "deviceBound" | "answerAfterPolls" | "silent" | "noiseAfterAnswer"
+        | "deviceBound"
+        | "answerAfterPolls"
+        | "silent"
+        | "noiseAfterAnswer"
+        | "asleep"
       >
     > = {},
   ) {
@@ -177,6 +187,8 @@ export class FakeAnthropic {
       compactions: [],
       polls: 0,
       noiseAfterAnswer: options.noiseAfterAnswer ?? 0,
+      asleep: options.asleep,
+      held: [],
     })
   }
 
@@ -402,6 +414,12 @@ export class FakeAnthropic {
     for (const e of body.events) {
       const payload = e.payload ?? {}
       if (e.event_type === "user") {
+        if (session.asleep) {
+          session.asleep = false
+          for (const h of session.held)
+            session.pending.push({ ...h, due: session.polls + h.due })
+          session.held = []
+        }
         // As CCR ingress stamps it from the request header.
         const platform = request.headers["anthropic-client-platform"]
         this.addEvent(
@@ -441,14 +459,20 @@ export class FakeAnthropic {
         this.addEvent(id, payload)
         continue
       }
-      if (e.event_type !== "control_request" || session.silent) continue
+      if (e.event_type !== "control_request") continue
+      // The API keeps the request as an event, as it keeps the answer.
+      this.addEvent(id, payload)
+      if (session.silent) continue
       const req = payload.request as Record<string, unknown>
       const requestId = payload.request_id as string
       if (req.subtype === "side_question") {
         const question = req.question as string
-        session.pending.push({
+        // A sleeping worker's request waits (its due is counted from waking).
+        ;(session.asleep ? session.held : session.pending).push({
           requestId,
-          due: session.polls + session.answerAfterPolls,
+          due: session.asleep
+            ? session.answerAfterPolls
+            : session.polls + session.answerAfterPolls,
           response:
             question === "fail"
               ? { subtype: "error", request_id: requestId, error: "No context" }

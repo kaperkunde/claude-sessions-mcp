@@ -36,7 +36,7 @@ function busySession(s: ReturnType<typeof setup>) {
 }
 
 describe("the tools", () => {
-  it("are eighteen, read tools marked read-only and the rest not", () => {
+  it("are nineteen, read tools marked read-only and the rest not", () => {
     const s = setup()
     const specs = toolSpecs(s.deps)
     const tiers = Object.fromEntries(
@@ -47,6 +47,7 @@ describe("the tools", () => {
       get_session: true,
       session_status: true,
       ask_session: true,
+      get_answer: true,
       list_environments: true,
       login_status: true,
       send_message: false,
@@ -197,7 +198,11 @@ describe("the tools", () => {
     expect(
       s.fake.sessions
         .get(ID)!
-        .events.filter((e) => e.event_type !== "control_response"),
+        .events.filter(
+          (e) =>
+            e.event_type !== "control_response" &&
+            e.event_type !== "control_request",
+        ),
     ).toHaveLength(0)
   })
 
