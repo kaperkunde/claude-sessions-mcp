@@ -96,7 +96,9 @@ if (session) {
       events: 10,
     })
     if (!status.ok) return fail(status)
-    return `state ${String(status.data.state)}, ${(status.data.recent as unknown[]).length} items`
+    if (!Array.isArray(status.data.messages))
+      return fail({ ...status, text: "The answer has no messages." })
+    return `state ${String(status.data.state)}, ${(status.data.recent as unknown[]).length} items, ${status.data.messages.length} messages, last text ${String(status.data.last_text_at)}`
   })
 
   await step("ask_session (side question)", async () => {
