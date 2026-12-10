@@ -36,6 +36,7 @@ describe("get_session", () => {
       },
       external_metadata: {
         post_turn_summary: { status_detail: "Fixing gate tests" },
+        turn: { ended_at: Date.UTC(2026, 10, 18, 16, 59, 30) },
       },
       worker_status: "running",
       connection_status: "connected",
@@ -55,6 +56,7 @@ describe("get_session", () => {
       branch: "claude/fix-x",
       model: "claude-opus-5-5",
       summary: "Fixing gate tests",
+      summary_as_of: "2026-11-18T16:59:30.000Z",
       url: `https://claude.ai/code/${ID}`,
       pending_note: null,
       pending_permission: null,

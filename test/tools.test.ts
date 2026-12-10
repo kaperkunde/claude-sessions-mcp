@@ -137,7 +137,11 @@ describe("the tools", () => {
     expect(text).not.toContain("SECRET THOUGHTS")
     expect(text).not.toContain("TOOL OUTPUT")
     expect(text).not.toContain("pnpm test")
-    expect(s.fake.requests.at(-1)!.path).toBe(
+    expect(answer.messages).toEqual([
+      expect.objectContaining({ text: "Looking at the gate tests." }),
+    ])
+    const paths = s.fake.requests.map((r) => r.path)
+    expect(paths).toContain(
       `/v1/code/sessions/${ID}/events?limit=30&sort_order=desc`,
     )
   })

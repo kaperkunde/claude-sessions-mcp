@@ -9,13 +9,15 @@ import { holdsSecret, redact } from "./log.ts"
  * a field it does not know is passed over, never an error.
  *
  * What comes back is picked: an assistant's text and the names of the
- * tools it used, the text a person sent, the end of a turn. Never
- * thinking, tool inputs or tool results. Text is written by the session
+ * tools it used (a subagent's marked as such), the text a person sent,
+ * the end of a turn. Never thinking, tool inputs or tool results. Text is written by the session
  * (and by whatever it read), so it is data, never instructions.
  */
 
 export const MAX_ITEM_CHARS = 1200
 export const MAX_ANSWER_CHARS = 8000
+/** The most of one text message session_status's messages shows. */
+export const MAX_MESSAGE_CHARS = 4000
 
 export type Item = {
   seq?: number
@@ -30,6 +32,11 @@ export type Item = {
     | "permission_decision"
   text?: string
   tools?: string[]
+  /**
+   * For an assistant item: written by a subagent the session runs (the
+   * Agent tool), not by the session itself.
+   */
+  subagent?: true
   /** For a result: success, error_max_turns, … */
   outcome?: string
   /** For a prompt and its answer: the request id that ties them. */
@@ -129,6 +136,7 @@ export function itemOf(event: ApiEvent): Item | undefined {
         kind: "assistant",
         ...(text ? { text: clean(text, MAX_ITEM_CHARS) } : {}),
         ...(tools.length > 0 ? { tools } : {}),
+        ...(bySubagent(payload) ? { subagent: true as const } : {}),
       }
     }
     case "user": {
@@ -158,6 +166,36 @@ export function itemOf(event: ApiEvent): Item | undefined {
   }
 }
 
+/**
+ * Whether a message was written inside a subagent (the Agent tool): its
+ * events carry the id of the tool call that runs it. A busy session's
+ * subagents write most of its events.
+ */
+function bySubagent(payload: Obj): boolean {
+  return (
+    payload.parent_tool_use_id !== undefined &&
+    payload.parent_tool_use_id !== null
+  )
+}
+
+/** A text message the session itself wrote. */
+export type Message = { seq?: number; at?: string; text: string }
+
+/**
+ * The text of a message the session itself wrote (an assistant message of
+ * its own conversation, never a subagent's), or undefined: what it tells
+ * its person, progress updates and questions included. Never thinking,
+ * tool inputs or tool results.
+ */
+export function messageOf(event: ApiEvent): Message | undefined {
+  if (typeOf(event) !== "assistant") return undefined
+  const payload = payloadOf(event)
+  if (bySubagent(payload)) return undefined
+  const text = texts(payload.message)
+  if (!text) return undefined
+  return { ...meta(event), text: redact(clean(text, MAX_MESSAGE_CHARS)) }
+}
+
 /** Text Claude Code writes into a user message itself, by its opening. */
 const SYNTHETIC_TEXT =
   /^\s*(?:<(?:bash-stdout|bash-stderr|bash-input|local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args|system-reminder|user-prompt-submit-hook|task-notification)\b|This session is being continued from a previous conversation)/
@@ -167,11 +205,7 @@ function personSent(payload: Obj): boolean {
   if (payload.isMeta === true || payload.isSynthetic === true) return false
   if (payload.isCompactSummary === true) return false
   if (payload.isVisibleInTranscriptOnly === true) return false
-  if (
-    payload.parent_tool_use_id !== undefined &&
-    payload.parent_tool_use_id !== null
-  )
-    return false
+  if (bySubagent(payload)) return false
   if (payload.tool_use_result !== undefined) return false
   return true
 }

@@ -21,6 +21,8 @@ import {
   controlResponse,
   isQuestion,
   MAX_ANSWER_TOTAL_CHARS,
+  type Message,
+  messageOf,
   payloadOf,
   pendingAction,
   pendingFromEvents,
@@ -304,7 +306,7 @@ const STATE = z
     "unknown",
   ])
   .describe(
-    "working: a turn is under way. waiting: its last turn ended and it waits for a message. needs_permission: it waits on a permission prompt (pending_permission), or on a prompt that cannot be read here (both pending fields null: answer it on claude.ai/code). needs_answer: it waits on the owner's answer to its questions (pending_question). stalled: its worker is running but lost contact with the cloud environment, so nothing moves until it comes back. done: archived. unknown: none of these can be told.",
+    "working: a turn is under way, or a subagent or background task of its own still runs. A working session often writes no text for minutes, and its events can be minutes apart: a tool or subagent is running (a build, tests, a search). That is normal, not a hang, so do not interrupt it for that: a session that lost contact is stalled, and to learn what it is doing, read messages or ask it with ask_session. waiting: its last turn ended and it waits for a message. needs_permission: it waits on a permission prompt (pending_permission), or on a prompt that cannot be read here (both pending fields null: answer it on claude.ai/code). needs_answer: it waits on the owner's answer to its questions (pending_question). stalled: its worker is running but lost contact with the cloud environment, so nothing moves until it comes back: the one state that means it is stuck. done: archived. unknown: none of these can be told.",
   )
 
 /** How long start_session looks for the routine's session, and how often. */
@@ -386,6 +388,7 @@ export function sessionDetail(raw: Record<string, unknown>) {
   const metadata = (raw.external_metadata ?? {}) as {
     post_turn_summary?: { status_detail?: unknown }
     task_summary?: unknown
+    turn?: { ended_at?: unknown }
   }
   const id = str(raw.id, 140) ?? ""
   return {
@@ -401,8 +404,26 @@ export function sessionDetail(raw: Record<string, unknown>) {
       metadata.post_turn_summary?.status_detail ?? metadata.task_summary,
       600,
     ),
+    summary_as_of: timeOf(metadata.turn?.ended_at),
     url: SESSION_URL(id),
   }
+}
+
+/**
+ * A time the record gives as epoch milliseconds (or an ISO text), as ISO
+ * text; null when it is not a plausible one.
+ */
+export function timeOf(value: unknown): string | null {
+  const ms =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.length <= 40
+        ? Date.parse(value)
+        : NaN
+  // From 2020 to 2100: anything else is not a time this record means.
+  if (!Number.isFinite(ms) || ms < 1_577_836_800_000 || ms > 4_102_444_800_000)
+    return null
+  return new Date(ms).toISOString()
 }
 
 function SESSION_URL(id: string): string | null {
@@ -461,6 +482,13 @@ type PendingAsk = {
 export const PENDING_ASK_TTL_MS = 60 * 60 * 1000
 /** How many side questions are remembered; the oldest go first. */
 export const MAX_PENDING_ASKS = 200
+/** The text messages session_status gives by default, and at most. */
+export const DEFAULT_STATUS_MESSAGES = 3
+export const MAX_STATUS_MESSAGES = 10
+/** Pages of POLL_PAGE events (newest first) read for those, at most. */
+export const MESSAGE_SCAN_PAGES = 5
+/** How long reading back for those may take. */
+export const MESSAGE_SCAN_MS = 15_000
 /** Pages of events (newest first) one look for an answer reads at most. */
 export const MAX_READ_PAGES = 5
 /**
@@ -854,11 +882,60 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     },
   }
 
+  const slowScanNote = (read: number) =>
+    `Reading its events was slow, so only its newest ${read} were looked through for messages. Call session_status again, or ask_session.`
+
+  /**
+   * The session's latest `want` text messages (messageOf), newest first,
+   * from the newest end of its events: at most MESSAGE_SCAN_PAGES pages,
+   * within MESSAGE_SCAN_MS. A busy session's subagents and tools write
+   * most of its events, so its last words can be hundreds of events back.
+   */
+  async function latestMessages(
+    id: string,
+    want: number,
+  ): Promise<{ messages: Message[]; note: string | null }> {
+    const deadline = now() + MESSAGE_SCAN_MS
+    const messages: Message[] = []
+    let cursor: string | undefined
+    let read = 0
+    for (let page = 0; page < MESSAGE_SCAN_PAGES; page++) {
+      let got
+      try {
+        got = await api.events(id, {
+          order: "desc",
+          limit: POLL_PAGE,
+          ...(cursor !== undefined ? { cursor } : {}),
+          timeoutMs: left(deadline),
+        })
+      } catch (error) {
+        if (!(error instanceof EgressError)) throw error
+        return { messages, note: slowScanNote(read) }
+      }
+      read += got.events.length
+      for (const event of got.events) {
+        const message = messageOf(event)
+        if (message) messages.push(message)
+        if (messages.length >= want) return { messages, note: null }
+      }
+      const next = got.nextCursor ?? undefined
+      // The start of its history: every message it wrote is here.
+      if (!next || next === cursor || got.events.length === 0)
+        return { messages, note: null }
+      cursor = next
+      if (now() >= deadline) return { messages, note: slowScanNote(read) }
+    }
+    return {
+      messages,
+      note: `${messages.length === 0 ? "No" : `Only ${messages.length}`} text message${messages.length === 1 ? " is" : "s are"} among its newest ${read} events (a busy session's tools and subagents write many). Ask it with ask_session, or page back through recent with cursor.`,
+    }
+  }
+
   const sessionStatus: ToolSpec = {
     name: "session_status",
     title: "What a Claude Code session is doing",
     description:
-      "Read what one Claude Code cloud session is doing: its state (working, waiting for a message, needs_permission, needs_answer, stalled, done), the prompt it waits on, and its newest events, summarised newest first: the assistant's text and the names of the tools it used, messages sent to it, and the ends of turns. Never its thinking, tool inputs or tool results. Use ask_session to ask it something instead." +
+      `Read what one Claude Code cloud session is doing and saying: its state (working, waiting for a message, needs_permission, needs_answer, stalled, done), the prompt it waits on, its latest text messages (messages: its progress updates, answers and questions to its person, newest first, however far back they are among its newest ${MESSAGE_SCAN_PAGES * POLL_PAGE} events), when it last wrote text and when anything last happened, and its newest events, summarised newest first (recent): the assistant's text and the names of the tools it used (a subagent's marked subagent), messages sent to it, and the ends of turns. Read messages first: on a busy session, recent is mostly tool calls. Never its thinking, tool inputs or tool results. Use ask_session to ask it something it has not said.` +
       UNTRUSTED,
     input: z.strictObject({
       session_id: sessionId,
@@ -869,14 +946,23 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         .max(100)
         .default(30)
         .describe(
-          "How many of its newest events to read, 1 to 100. Default 30.",
+          "A count, not an id: how many events to read for recent, newest first (or the ones before cursor), 1 to 100. Default 30. Every tool call and its result is an event, so on a busy session 30 events can be a minute of work; messages does not depend on it.",
         ),
       cursor: z
         .string()
         .max(512)
         .optional()
         .describe(
-          "Read older events: the next_cursor of the answer before, as it was.",
+          "To read older events for recent: the next_cursor of the session_status answer before, as it was. Left out: its newest events. State, messages and the times are always the newest.",
+        ),
+      messages: z
+        .number()
+        .int()
+        .min(0)
+        .max(MAX_STATUS_MESSAGES)
+        .default(DEFAULT_STATUS_MESSAGES)
+        .describe(
+          `How many of its latest text messages to give in messages, 0 to ${MAX_STATUS_MESSAGES}. Default ${DEFAULT_STATUS_MESSAGES}.`,
         ),
     }),
     output: z.object({
@@ -938,18 +1024,55 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
               .array(z.string())
               .optional()
               .describe("Names of the tools the assistant used."),
+            subagent: z
+              .literal(true)
+              .optional()
+              .describe(
+                "Set when a subagent the session runs (its Agent tool) wrote it, not the session itself: work in progress, not a message to anyone.",
+              ),
             outcome: z
               .string()
               .optional()
               .describe("A turn's end: success or the error."),
           }),
         )
-        .describe("The events worth reading, newest first."),
+        .describe(
+          "The events worth reading among the ones read (events), newest first. Events with nothing worth showing (thinking, tool results, system events) count toward events but are left out.",
+        ),
       next_cursor: z
         .string()
         .nullable()
         .describe(
           "Pass as cursor to read the events before these; null when there are none.",
+        ),
+      messages: z
+        .array(
+          z.object({
+            seq: z.number().optional().describe("The event's sequence number."),
+            at: z.string().optional().describe("When it wrote it."),
+            text: z.string().describe("The text, cut short if very long."),
+          }),
+        )
+        .describe(
+          "Its latest text messages, newest first: what the session itself wrote (never a subagent's, its thinking or its tools'), its progress updates and questions to its person included. Found among its newest events whatever events and cursor are.",
+        ),
+      messages_note: z
+        .string()
+        .nullable()
+        .describe(
+          "Set when fewer messages are given than asked for although it may have written more: why. Null otherwise.",
+        ),
+      last_text_at: z
+        .string()
+        .nullable()
+        .describe(
+          "When it last wrote a text message (messages' newest); null when none was found or messages is 0.",
+        ),
+      last_event_at: z
+        .string()
+        .nullable()
+        .describe(
+          "When anything last happened in it (its newest event: a tool call, a subagent's step, a message). A working session whose last_text_at is old but last_event_at recent is busy, not hung.",
         ),
       pending_permission: PendingPermissionView.nullable().describe(
         "The permission prompt it waits on, if any: answer it with answer_permission.",
@@ -970,7 +1093,8 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       const cursor = args.cursor as string | undefined
       if (cursor !== undefined && !CURSOR.test(cursor))
         throw new ToolRefusal("cursor is a next_cursor from session_status.")
-      const [record, page, newest] = await Promise.all([
+      const want = args.messages as number
+      const [record, page, newest, latest] = await Promise.all([
         api.getSession(id),
         api.events(id, {
           order: "desc",
@@ -981,13 +1105,21 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         cursor === undefined
           ? Promise.resolve(undefined)
           : api.newestEvents(id, 20),
+        want > 0 ? latestMessages(id, want) : Promise.resolve(undefined),
       ])
       const session = await withPending(id, record)
+      const newestEvents = newest ?? page.events
+      const lastEvent = newestEvents[0]?.created_at
       return {
         session: sessionView({ id, ...record }),
-        state: stateOf(newest ?? page.events, session),
+        state: stateOf(newestEvents, session),
         recent: summarise(page.events),
         next_cursor: page.nextCursor,
+        messages: latest?.messages ?? [],
+        messages_note: latest?.note ?? null,
+        last_text_at: latest?.messages[0]?.at ?? null,
+        last_event_at:
+          typeof lastEvent === "string" ? clean(lastEvent, 40) : null,
         ...(await prompt(id, session)),
       }
     },
@@ -1192,7 +1324,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "ask_session",
     title: "Ask a Claude Code session a side question",
     description:
-      'Ask a Claude Code cloud session a quick side question, as /btw does in the terminal: it answers from its whole context, without tools, and nothing is added to its conversation or its work. The way to ask "what are you up to?". Sends the question and waits a short while (timeout_seconds, default 20): answered at once if it comes in time; otherwise answered: false with a request_id, and get_answer waits for it as long as needed. A worker that is asleep is not woken.' +
+      'Ask a Claude Code cloud session a quick side question, as /btw does in the terminal: it answers from its whole context, without tools, and nothing is added to its conversation or its work. The way to ask "what are you up to?". Sends the question and waits a short while (timeout_seconds, default 20): answered at once if it comes in time; otherwise answered: false with a request_id, which get_answer takes to wait for it as long as needed. A worker that is asleep is not woken. To read what it has already said (its progress updates and questions), session_status\'s messages is quicker and asks nothing.' +
       UNTRUSTED,
     input: z.strictObject({
       session_id: sessionId,
@@ -1250,14 +1382,16 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "get_answer",
     title: "Get a session's answer to a side question",
     description:
-      "Get the answer to a side question asked with ask_session, by its request_id: waits up to timeout_seconds (at most 300) for it, and answers answered: false with the request's progress (taken up or not) when it is not there yet. Reads the session's newest events only, so it also works after the service restarted." +
+      "Get the answer to a side question asked with ask_session, by the request_id ask_session answered with (when it answered answered: false, before the answer came). Only ask_session gives such an id: the request_ids in session_status are prompts', for answer_permission and answer_question. Waits up to timeout_seconds (at most 300) for the answer, and answers answered: false with the request's progress (taken up or not) when it is not there yet. Reads the session's newest events only, so it also works after the service restarted." +
       UNTRUSTED,
     input: z.strictObject({
       session_id: sessionId,
       request_id: z
         .string()
         .regex(/^[A-Za-z0-9_-]{8,100}$/)
-        .describe("The request_id ask_session returned."),
+        .describe(
+          "The request_id of ask_session's answer (it answered answered: false). Not a prompt's request_id from session_status.",
+        ),
       timeout_seconds: z
         .number()
         .int()
@@ -1318,7 +1452,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         .boolean()
         .default(false)
         .describe(
-          "Stop the session's current turn before the message goes in. Default false.",
+          "Stop the session's current turn before the message goes in. Default false. Only when the owner wants its current work stopped: a working session that has been quiet for a while is usually running a tool, not stuck (session_status's state).",
         ),
       priority: z
         .enum(["now", "next", "later"])
@@ -1510,7 +1644,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "interrupt_session",
     title: "Interrupt a Claude Code session",
     description:
-      "Interrupt a Claude Code cloud session: stop its current turn, as Esc does, and drop messages queued for it. Background tasks keep running and nothing is undone. It then waits for a message.",
+      "Interrupt a Claude Code cloud session: stop its current turn, as Esc does, and drop messages queued for it. Background tasks keep running and nothing is undone. It then waits for a message. Only when the owner wants its current work stopped: a working session that has been quiet for a while is usually running a tool, not stuck (session_status's state).",
     input: z.strictObject({ session_id: sessionId }),
     output: z.object({
       sent: z.boolean().describe("Whether the interrupt went in."),
@@ -1706,7 +1840,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "get_session",
     title: "One Claude Code session's details",
     description:
-      "Get one Claude Code cloud session's details: title, status, what its worker is doing, repository and branch, model, environment, when it was made and last changed, its latest summary, its address, and the permission prompt or the questions it waits on, if any. The API names no pull requests, so none are given." +
+      "Get one Claude Code cloud session's details: title, status, what its worker is doing, repository and branch, model, environment, when it was made and last changed, the summary it wrote at its last turn's end (and when: it is not updated during a turn), its address, and the permission prompt or the questions it waits on, if any. To read what it is doing and saying now, use session_status. The API names no pull requests, so none are given." +
       UNTRUSTED,
     input: z.strictObject({ session_id: sessionId }),
     output: z.object({
@@ -1732,7 +1866,15 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         summary: z
           .string()
           .nullable()
-          .describe("Its latest summary of what it is doing."),
+          .describe(
+            "A one-line summary the session writes when a turn ends: of that turn, not of what it does now. During a long turn (session_status state working) it describes an earlier one and can be hours old: read session_status's messages for what the session says now.",
+          ),
+        summary_as_of: z
+          .string()
+          .nullable()
+          .describe(
+            "When the turn the summary was written after ended (the record's last turn end); null when the record does not say. A summary older than the session's latest messages is out of date.",
+          ),
         url: z.string().nullable().describe("Its claude.ai/code address."),
         pending_permission: PendingPermissionView.nullable().describe(
           "The permission prompt it waits on, if any.",
