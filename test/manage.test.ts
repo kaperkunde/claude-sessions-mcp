@@ -48,6 +48,7 @@ describe("get_session", () => {
       status: "active",
       updated_at: "2026-11-18T17:00:00Z",
       repo: "kaperkunde/pcp",
+      repos: ["kaperkunde/pcp"],
       worker_status: "running",
       connection_status: "connected",
       environment_id: "env_01DefaultCloud",

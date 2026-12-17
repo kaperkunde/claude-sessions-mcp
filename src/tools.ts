@@ -7,12 +7,21 @@ import {
   ApiError,
   CLIENT_PLATFORM,
   CURSOR,
+  routineName,
   sessionIdOf,
+  sessionRepos,
   type ApiEvent,
   type SessionsApi,
 } from "./api.ts"
 import { CliRefusal, type Cli } from "./cli.ts"
-import { ENVIRONMENT_ID, StartRefusal, checkStart } from "./start.ts"
+import {
+  ENVIRONMENT_ID,
+  GITHUB_REPO,
+  StartRefusal,
+  checkStart,
+  startRepos,
+  taskTitle,
+} from "./start.ts"
 import { RenewalError, SignedOut, type Credentials } from "./credentials.ts"
 import { EgressError } from "./egress.ts"
 import {
@@ -50,7 +59,7 @@ import type { StartedLog } from "./started.ts"
  * /btw: answered from the session's context, nothing added to its
  * conversation), get_answer (its answer, by request id), list_environments and login_status. Writing:
  * send_message, interrupt_session, answer_permission, answer_question,
- * start_session, archive_session, unarchive_session, rename_session,
+ * start_session, add_session_repos, archive_session, unarchive_session, rename_session,
  * login_start and login_finish. Inputs are closed objects with every
  * property described; outputs are JSON, as structuredContent and as
  * text. Every tool states all four annotations. No tool answers a
@@ -192,18 +201,7 @@ function str(value: unknown, max = 200): string | null {
 
 /** A session record as the API answers it, cut to the fields shown. */
 export function sessionView(raw: Record<string, unknown>) {
-  const config = raw.config as { sources?: unknown } | undefined
-  const sources = Array.isArray(config?.sources) ? config.sources : []
-  const source = sources.find(
-    (s: unknown) =>
-      !!s &&
-      typeof s === "object" &&
-      (s as { type?: unknown }).type === "git_repository",
-  ) as { url?: unknown } | undefined
-  const url = typeof source?.url === "string" ? source.url : undefined
-  const repo = url
-    ? (/^https:\/\/github\.com\/([^/]+\/[^/.]+)/.exec(url)?.[1] ?? null)
-    : null
+  const repo = sessionRepos(raw)[0] ?? null
   return {
     id: str(raw.id, 140) ?? "",
     title: str(raw.title) ?? "Untitled",
@@ -393,6 +391,7 @@ export function sessionDetail(raw: Record<string, unknown>) {
   const id = str(raw.id, 140) ?? ""
   return {
     ...sessionView(raw),
+    repos: sessionRepos(raw),
     worker_status: str(raw.worker_status, 40),
     connection_status: str(raw.connection_status, 40),
     environment_id: str(raw.environment_id, 140),
@@ -1663,13 +1662,15 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     name: "start_session",
     title: "Start a Claude Code cloud session",
     description:
-      "Start a new Claude Code cloud session on a GitHub repository with a task as its first message, with the owner's claude.ai connectors (PCP and the like) attached, in the account's default Anthropic cloud environment (the one marked default, else the one named Default, else the first) or the one environment_id names (list_environments). It is started through a one-off routine, so the answer names it too and gives the session's direct url: claude.ai/code's own list may not show a routine-started session, while list_sessions does (with its routine_id). It starts working at once, on the owner's plan. Start only what the owner asked for; check list_sessions before trying again after a failure.",
+      "Start a new Claude Code cloud session on a GitHub repository (and any extra_repos), with a task as its first message, in the account's default Anthropic cloud environment (the one marked default, else the one named Default, else the first) or the one environment_id names (list_environments). The repositories are its sources: cloned, and it can push to a claude/ branch in the first. The answer says which are attached, checked on the session itself; a start that leaves one out is an error. With connectors (the default) it has the owner's claude.ai connectors (PCP and the like): it is then started through a one-off routine, which claude.ai lists apart from the owner's sessions (not in Recents or the claude.ai/code list; open its url, or find it with list_sessions). With connectors: false it is started as the owner's own session, listed in Recents, but with no claude.ai connectors. It gets a plain title (title, else the task's first words). It starts working at once, on the owner's plan. Start only what the owner asked for; check list_sessions before trying again after a failure.",
     input: z.strictObject({
       repo: z
         .string()
         .min(3)
         .max(140)
-        .describe("The GitHub repository, as owner/name."),
+        .describe(
+          "The GitHub repository it works in, as owner/name: cloned, with a branch to push to.",
+        ),
       task: z
         .string()
         .min(1)
@@ -1680,9 +1681,30 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
         .min(1)
         .max(200)
         .default("main")
+        .describe("The branch of repo the session starts from. Default main."),
+      extra_repos: z
+        .array(z.string().min(3).max(140))
+        .max(10)
+        .default([])
         .describe(
-          "The repository's default branch, which the session starts from. Default main.",
+          "More GitHub repositories to attach, as owner/name (shared libraries and the like), each on its default branch: cloned beside repo, and pushable on a claude/ branch.",
         ),
+      connectors: z
+        .boolean()
+        .default(true)
+        .describe(
+          "true (default): with the owner's claude.ai connectors (PCP), started through a routine, so claude.ai lists it apart. false: listed in claude.ai Recents as the owner's own, without connectors.",
+        ),
+      title: z
+        .string()
+        .min(1)
+        .max(200)
+        .refine((value) => !UNSEEN.test(value) && value.trim().length > 0, {
+          message:
+            "One line of visible characters: no control, bidi or zero-width characters.",
+        })
+        .optional()
+        .describe("Its title, one line. Left out: the task's first words."),
       environment_id: z
         .string()
         .max(128)
@@ -1703,13 +1725,25 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
       environment_id: z.string().describe("The environment it runs in."),
       routine_id: z
         .string()
+        .nullable()
         .describe(
-          "The one-off routine that started it. Never delete it: that deletes the session.",
+          "The one-off routine that started it (with connectors); null without. Never delete it: that deletes the session.",
+        ),
+      repos: z
+        .array(z.string())
+        .nullable()
+        .describe(
+          "The repositories attached to it, as the session itself says, owner/name; null when they could not be checked (note says why).",
         ),
       connectors: z
         .array(z.string())
         .describe(
           "The connectors attached, by display name. Empty: it will not have PCP or other connectors.",
+        ),
+      listed: z
+        .boolean()
+        .describe(
+          "Whether claude.ai lists it with the owner's sessions (Recents, claude.ai/code): false for one started with connectors.",
         ),
       note: z
         .string()
@@ -1719,7 +1753,17 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     annotations: WRITE,
     async run(args) {
       const task = (args.task as string).trim()
-      checkStart(args.repo as string, task, args.branch as string)
+      const repo = args.repo as string
+      const branch = args.branch as string
+      checkStart(repo, task, branch)
+      const repos = startRepos(
+        repo,
+        branch,
+        (args.extra_repos as string[] | undefined) ?? [],
+      )
+      const title =
+        (args.title as string | undefined)?.trim() || taskTitle(task)
+      const withConnectors = args.connectors !== false
       const requested = args.environment_id as string | undefined
       if (requested !== undefined && !ENVIRONMENT_ID.test(requested))
         throw new ToolRefusal("environment_id is an id from list_environments.")
@@ -1740,98 +1784,220 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
           )
         environmentId = chosen
       }
-      // The account's connectors, named so the routine attaches them. A
-      // failure here is not a failure to start: the server then attaches
-      // the account's own, and the answer says they could not be named.
-      let named: { id: string; displayName: string; url: string }[] = []
-      let listFailed = false
-      try {
-        named = await api.connectors()
-      } catch (error) {
-        if (error instanceof SignedOut || error instanceof RenewalError)
-          throw error
-        listFailed = true
-        deps.logger.warn("connectors_unlisted", {
-          status: error instanceof ApiError ? error.status : undefined,
-        })
-      }
-      const taken = new Set<string>()
-      const connections = named.map((c) => ({
-        connector_uuid: c.id,
-        name: uniqueName(connectorName(c.displayName), taken),
-        url: c.url,
-      }))
-      const routineId = await api.createRoutine({
-        repo: args.repo as string,
-        branch: args.branch as string,
-        task,
-        environmentId,
-        connections,
-      })
+      const notes: string[] = []
       let sessionId: string | null
-      try {
-        sessionId = await api.runRoutine(routineId)
-      } catch (error) {
-        const mayHaveStarted =
-          error instanceof ApiError &&
-          (error.status === 0 || error.status >= 500 || error.status === 408)
-        // A refusal started nothing; the routine stays, poke-only and off.
-        if (error instanceof ApiError)
-          throw new ApiError(
-            error.status,
-            mayHaveStarted
-              ? `${error.message} (Its routine is ${routineId}.)`
-              : `${error.message} The routine ${routineId} was made but did not run, so no session started.`,
-          )
-        throw error
-      }
-      // The run's answer may not name the session: look among the routine's.
-      const deadline = now() + FIND_SESSION_MS
-      for (let tries = 0; sessionId === null; tries++) {
-        if (tries > 0) await sleep(FIND_SESSION_POLL_MS)
+      let routineId: string | null = null
+      let named: { id: string; displayName: string; url: string }[] = []
+      if (!withConnectors) {
+        sessionId = await api.createSession({
+          title,
+          repos,
+          task,
+          environmentId,
+        })
+      } else {
+        // The account's connectors, named so the routine attaches them. A
+        // failure here is not a failure to start: the server then attaches
+        // the account's own, and the answer says they could not be named.
+        let listFailed = false
         try {
-          sessionId = (await api.routineSessions(routineId))[0] ?? null
+          named = await api.connectors()
         } catch (error) {
           if (error instanceof SignedOut || error instanceof RenewalError)
             throw error
+          listFailed = true
+          deps.logger.warn("connectors_unlisted", {
+            status: error instanceof ApiError ? error.status : undefined,
+          })
         }
-        if (sessionId !== null || now() >= deadline) break
-      }
-      // Done: shown as such. Never deleted, which would delete the session.
-      try {
-        await api.disableRoutine(routineId)
-      } catch (error) {
-        deps.logger.warn("routine_not_disabled", {
-          status: error instanceof ApiError ? error.status : undefined,
+        const taken = new Set<string>()
+        const connections = named.map((c) => ({
+          connector_uuid: c.id,
+          name: uniqueName(connectorName(c.displayName), taken),
+          url: c.url,
+        }))
+        const madeId = await api.createRoutine({
+          name: routineName(task),
+          repos,
+          task,
+          environmentId,
+          connections,
         })
+        routineId = madeId
+        try {
+          sessionId = await api.runRoutine(madeId)
+        } catch (error) {
+          const mayHaveStarted =
+            error instanceof ApiError &&
+            (error.status === 0 || error.status >= 500 || error.status === 408)
+          // A refusal started nothing; the routine stays, poke-only and off.
+          if (error instanceof ApiError)
+            throw new ApiError(
+              error.status,
+              mayHaveStarted
+                ? `${error.message} (Its routine is ${madeId}.)`
+                : `${error.message} The routine ${madeId} was made but did not run, so no session started.`,
+            )
+          throw error
+        }
+        // The run's answer may not name the session: look among the routine's.
+        const deadline = now() + FIND_SESSION_MS
+        for (let tries = 0; sessionId === null; tries++) {
+          if (tries > 0) await sleep(FIND_SESSION_POLL_MS)
+          try {
+            sessionId = (await api.routineSessions(madeId))[0] ?? null
+          } catch (error) {
+            if (error instanceof SignedOut || error instanceof RenewalError)
+              throw error
+          }
+          if (sessionId !== null || now() >= deadline) break
+        }
+        // Done: shown as such. Never deleted, which would delete the session.
+        try {
+          await api.disableRoutine(madeId)
+        } catch (error) {
+          deps.logger.warn("routine_not_disabled", {
+            status: error instanceof ApiError ? error.status : undefined,
+          })
+        }
+        if (listFailed)
+          notes.push(
+            "The account's connectors could not be listed, so none were named: the server attaches the account's connected connectors itself, if it does.",
+          )
+        else if (connections.length === 0)
+          notes.push(
+            "The session will not have PCP or other connectors: the account lists none it can attach.",
+          )
+        if (sessionId !== null) {
+          deps.started?.record({
+            routine_id: madeId,
+            session_id: sessionId,
+            created_at: new Date(now()).toISOString(),
+          })
+          // claude.ai titles a routine's run "⚡ <routine name>": give it
+          // the plain title instead.
+          try {
+            await api.rename(sessionId, title)
+          } catch (error) {
+            if (error instanceof SignedOut || error instanceof RenewalError)
+              throw error
+            notes.push(
+              "Its title could not be set, so it shows the routine's name: rename_session can set it.",
+            )
+          }
+        } else
+          notes.push(
+            `The session was not seen yet: it appears in list_sessions within a minute (routine ${madeId}); its repositories and title could not be checked or set.`,
+          )
       }
-      const notes: string[] = []
-      if (listFailed)
+      const url = sessionId ? (SESSION_URL(sessionId) ?? null) : null
+      // The repositories, as the session itself has them (#9).
+      let attached: string[] | null = null
+      if (sessionId !== null) {
+        try {
+          attached = sessionRepos(await api.getSession(sessionId))
+        } catch (error) {
+          if (error instanceof SignedOut || error instanceof RenewalError)
+            throw error
+          notes.push(
+            "Its repositories could not be checked: get_session shows them.",
+          )
+        }
+      }
+      if (attached !== null) {
+        const have = new Set(attached.map((r) => r.toLowerCase()))
+        const missing = repos
+          .map((r) => r.repo)
+          .filter((r) => !have.has(r.toLowerCase()))
+        if (missing.length > 0)
+          throw new ToolRefusal(
+            `Session ${sessionId} started (${url ?? "no url"}${routineId ? `, routine ${routineId}` : ""}), but ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not attached to it, so it cannot clone or push ${missing.length === 1 ? "it" : "them"}${attached.length ? ` (it has ${attached.join(", ")})` : " (it has no repository)"}. Archive it and start again, or ask the owner to add ${missing.length === 1 ? "it" : "them"} on claude.ai/code. Do not tell the session that it has ${missing.length === 1 ? "this repository" : "these repositories"}.`,
+          )
+      }
+      if (withConnectors)
         notes.push(
-          "The account's connectors could not be listed, so none were named: the server attaches the account's connected connectors itself, if it does.",
+          "Started through a routine so it has the connectors: claude.ai does not list it in Recents or on claude.ai/code, so give the owner its url (or start with connectors: false for one listed as the owner's own, without connectors).",
         )
-      else if (connections.length === 0)
-        notes.push(
-          "The session will not have PCP or other connectors: the account lists none it can attach.",
-        )
-      if (sessionId === null)
-        notes.push(
-          `The session was not seen yet: it appears in list_sessions within a minute (routine ${routineId}).`,
-        )
-      if (sessionId !== null)
-        deps.started?.record({
-          routine_id: routineId,
-          session_id: sessionId,
-          created_at: new Date(now()).toISOString(),
-        })
       return {
         session_id: sessionId,
-        url: sessionId ? (SESSION_URL(sessionId) ?? null) : null,
-        title: task.replace(/\s+/g, " ").slice(0, 75),
+        url,
+        title,
         environment_id: environmentId,
         routine_id: routineId,
+        repos: attached,
         connectors: named.map((c) => c.displayName),
+        listed: !withConnectors,
         note: notes.length ? notes.join(" ") : null,
+      }
+    },
+  }
+
+  const addSessionRepos: ToolSpec = {
+    name: "add_session_repos",
+    title: "Attach repositories to a running session",
+    description:
+      "Ask a Claude Code cloud session to attach more GitHub repositories (owner/name) to itself, cloned and pushable. The sessions API cannot change a running session's repositories, so this sends the session a message asking it to attach them with its own add_repo tool; the session then asks the owner to approve that (a permission prompt, on claude.ai/code or in session_status), and only the owner's approval attaches them. Repositories it already has are left out. Read get_session's repos afterwards to see what it has.",
+    input: z.strictObject({
+      session_id: sessionId,
+      repos: z
+        .array(z.string().min(3).max(140))
+        .min(1)
+        .max(10)
+        .describe("The GitHub repositories to attach, as owner/name."),
+    }),
+    output: z.object({
+      requested: z
+        .array(z.string())
+        .describe(
+          "The repositories the session was asked to attach; empty when it had them all.",
+        ),
+      already_attached: z
+        .array(z.string())
+        .describe("The repositories it had already, owner/name."),
+      note: z.string().describe("What happens next."),
+    }),
+    annotations: WRITE,
+    async run(args) {
+      const id = requireSession(args.session_id)
+      const wanted = args.repos as string[]
+      for (const r of wanted)
+        if (!GITHUB_REPO.test(r))
+          throw new ToolRefusal(
+            `repos holds GitHub repositories as owner/name: ${JSON.stringify(r).slice(0, 80)} is not one.`,
+          )
+      const have = sessionRepos(await api.getSession(id))
+      const known = new Set(have.map((r) => r.toLowerCase()))
+      const requested: string[] = []
+      for (const r of wanted)
+        if (!known.has(r.toLowerCase())) {
+          known.add(r.toLowerCase())
+          requested.push(r)
+        }
+      if (requested.length === 0)
+        return {
+          requested,
+          already_attached: have,
+          note: "It has them all already: nothing was sent.",
+        }
+      await api.postEvents(id, [
+        {
+          event_type: "user",
+          payload: {
+            type: "user",
+            uuid: randomUUID(),
+            session_id: id,
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: `The owner asked for these GitHub repositories to be attached to this session: ${requested.join(", ")}. Attach each with your add_repo tool (access: push) and clone it as its result says; the owner approves the attach. Then say in one line which are attached.`,
+            },
+          },
+        },
+      ])
+      return {
+        requested,
+        already_attached: have,
+        note: "Sent. The session asks the owner to approve add_repo (a permission prompt: session_status shows it, and claude.ai/code). Until then it does not have them; get_session's repos and session_status show how it went.",
       }
     },
   }
@@ -1845,6 +2011,11 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     input: z.strictObject({ session_id: sessionId }),
     output: z.object({
       session: Session.extend({
+        repos: z
+          .array(z.string())
+          .describe(
+            "Every GitHub repository attached to it (cloned, pushable on its branch), owner/name; repo is the first.",
+          ),
         worker_status: z
           .string()
           .nullable()
@@ -2377,6 +2548,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     answerPermission,
     answerQuestion,
     startSession,
+    addSessionRepos,
     archiveSession,
     unarchiveSession,
     renameSession,

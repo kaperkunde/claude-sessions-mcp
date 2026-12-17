@@ -334,52 +334,44 @@ export class SessionsApi {
    * task as its first message, as claude.ai's own routines do. It has no
    * schedule, so it only ever runs when it is run. `connections` name the
    * connectors it attaches; none lets the server attach the account's.
+   * Sources and outcomes take the shape the CLI documents for routines
+   * (`{git_repository: {url, revision}}`): the flat session shape is
+   * dropped from a routine without a word, which left #9's sessions with
+   * no repository.
    */
   async createRoutine(input: {
-    repo: string
-    branch: string
+    name: string
+    repos: RepoSource[]
     task: string
     environmentId: string
     connections?: { connector_uuid: string; name: string; url: string }[]
   }): Promise<string> {
-    const title = routineName(input.task)
     const { data } = await this.createCall("/v1/code/triggers", {
-      name: title,
+      name: input.name,
       job_config: {
         ccr: {
-          ...(input.environmentId.startsWith("ccpool_")
-            ? { self_hosted_runner_pool_id: input.environmentId }
-            : { environment_id: input.environmentId }),
+          ...environmentField(input.environmentId),
           session_context: {
-            sources: [
-              {
-                type: "git_repository",
-                url: `https://github.com/${input.repo}`,
-                revision: input.branch,
+            sources: input.repos.map((r) => ({
+              git_repository: {
+                url: repoUrl(r.repo),
+                ...(r.branch !== undefined
+                  ? { revision: `refs/heads/${r.branch}` }
+                  : {}),
               },
-            ],
+            })),
             outcomes: [
               {
-                type: "git_repository",
-                git_info: {
-                  type: "github",
-                  repo: input.repo,
-                  branches: [`claude/task-${randomBytes(3).toString("hex")}`],
+                git_repository: {
+                  git_info: {
+                    repo: input.repos[0]!.repo,
+                    branches: [workBranch()],
+                  },
                 },
               },
             ],
           },
-          events: [
-            {
-              data: {
-                uuid: randomUUID(),
-                session_id: "",
-                type: "user",
-                parent_tool_use_id: null,
-                message: { role: "user", content: input.task },
-              },
-            },
-          ],
+          events: [{ data: firstMessage(input.task) }],
         },
       },
       ...(input.connections?.length
@@ -392,6 +384,56 @@ export class SessionsApi {
       throw new ApiError(
         200,
         "The sessions API answered with no usable routine id. Nothing was started.",
+      )
+    return id
+  }
+
+  /**
+   * Starts a session straight away (`POST /v1/code/sessions`, as the CLI's
+   * own create does), with the repositories as its sources and a work
+   * branch in the first one. It lists like one the owner started, but the
+   * API attaches no claude.ai connectors to it (it drops
+   * `mcp_connector_ids` from this client).
+   */
+  async createSession(input: {
+    title: string
+    repos: RepoSource[]
+    task: string
+    environmentId: string
+  }): Promise<string> {
+    const { data } = await this.createCall(
+      "/v1/code/sessions",
+      {
+        title: input.title,
+        ...environmentField(input.environmentId),
+        events: [{ payload: firstMessage(input.task) }],
+        config: {
+          sources: input.repos.map((r) => ({
+            type: "git_repository",
+            url: repoUrl(r.repo),
+            ...(r.branch !== undefined
+              ? { revision: `refs/heads/${r.branch}` }
+              : {}),
+          })),
+          outcomes: [
+            {
+              type: "git_repository",
+              git_info: {
+                type: "github",
+                repo: input.repos[0]!.repo,
+                branches: [workBranch()],
+              },
+            },
+          ],
+        },
+      },
+      { beta: API_BETA, clientPlatform: CLIENT_PLATFORM },
+    )
+    const id = sessionIdIn(data)
+    if (id === null)
+      throw new ApiError(
+        200,
+        "The sessions API answered with no usable session id: check list_sessions before trying again, so it is not started twice.",
       )
     return id
   }
@@ -487,11 +529,15 @@ export class SessionsApi {
   private async createCall(
     path: string,
     body: unknown,
+    options: { beta?: string; clientPlatform?: string } = {},
   ): Promise<{ status: number; data: unknown }> {
     try {
       return await this.call("POST", path, body, {
         kind: "create",
-        beta: TRIGGERS_BETA,
+        beta: options.beta ?? TRIGGERS_BETA,
+        ...(options.clientPlatform !== undefined
+          ? { clientPlatform: options.clientPlatform }
+          : {}),
       })
     } catch (error) {
       if (
@@ -635,6 +681,56 @@ export function sessionRecord(data: unknown): Record<string, unknown> {
   return inner && typeof inner === "object" && !Array.isArray(inner)
     ? (inner as Record<string, unknown>)
     : {}
+}
+
+/** A repository a session starts with, and the branch to check out (its default when left out). */
+export type RepoSource = { repo: string; branch?: string }
+
+function repoUrl(repo: string): string {
+  return `https://github.com/${repo}`
+}
+
+/** The branch a started session pushes its work to (the API adds a suffix). */
+function workBranch(): string {
+  return `claude/task-${randomBytes(3).toString("hex")}`
+}
+
+/** A cloud environment, or a self-hosted pool, as a create body names it. */
+function environmentField(id: string): Record<string, string> {
+  return id.startsWith("ccpool_")
+    ? { self_hosted_runner_pool_id: id }
+    : { environment_id: id }
+}
+
+/** The task as a session's first user event. */
+function firstMessage(task: string): Record<string, unknown> {
+  return {
+    uuid: randomUUID(),
+    session_id: "",
+    type: "user",
+    parent_tool_use_id: null,
+    message: { role: "user", content: task },
+  }
+}
+
+/**
+ * The GitHub repositories a session record has as sources, as owner/name,
+ * in order. Other sources (and other hosts) are left out.
+ */
+export function sessionRepos(raw: Record<string, unknown>): string[] {
+  const config = raw.config as { sources?: unknown } | undefined
+  const sources = Array.isArray(config?.sources) ? config.sources : []
+  const repos: string[] = []
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue
+    const s = source as { type?: unknown; url?: unknown }
+    if (s.type !== "git_repository" || typeof s.url !== "string") continue
+    const m = /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(
+      s.url,
+    )
+    if (m) repos.push(m[1]!)
+  }
+  return repos
 }
 
 /**

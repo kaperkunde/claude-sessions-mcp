@@ -36,7 +36,7 @@ function busySession(s: ReturnType<typeof setup>) {
 }
 
 describe("the tools", () => {
-  it("are nineteen, read tools marked read-only and the rest not", () => {
+  it("are twenty, read tools marked read-only and the rest not", () => {
     const s = setup()
     const specs = toolSpecs(s.deps)
     const tiers = Object.fromEntries(
@@ -57,6 +57,7 @@ describe("the tools", () => {
       answer_permission: false,
       answer_question: false,
       start_session: false,
+      add_session_repos: false,
       archive_session: false,
       unarchive_session: false,
       rename_session: false,

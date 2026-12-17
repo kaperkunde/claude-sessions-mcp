@@ -97,7 +97,7 @@ describe("the HTTP side", () => {
     expect(right.status).toBe(200)
   })
 
-  it("lists the nineteen tools over MCP, with their annotations", async () => {
+  it("lists the twenty tools over MCP, with their annotations", async () => {
     const { base, fake } = await serve("a-long-enough-token-123")
     const client = new Client({ name: "test", version: "1" })
     await client.connect(
@@ -109,6 +109,7 @@ describe("the HTTP side", () => {
     )
     const { tools } = await client.listTools()
     expect(tools.map((t) => t.name).sort()).toEqual([
+      "add_session_repos",
       "answer_permission",
       "answer_question",
       "archive_session",

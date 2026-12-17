@@ -116,6 +116,10 @@ export class FakeAnthropic {
   connectorsFailure: number | undefined
   /** Every body POSTed to /v1/code/triggers that was accepted. */
   routines: Record<string, any>[] = []
+  /** Every body POSTed to /v1/code/sessions (a plain start) that was accepted, with its headers. */
+  created: { body: Record<string, any>; headers: Record<string, string> }[] = []
+  /** A started session gets no sources, whatever was asked (as #9 saw). */
+  dropSources = false
   /** Running a routine names the session in its answer. */
   runNamesSession = true
   /** Running a routine answers this status instead (the session still starts). */
@@ -298,6 +302,8 @@ export class FakeAnthropic {
       })
     }
     const parts = url.pathname.split("/").filter(Boolean) // v1 code sessions [id] [events|archive|unarchive]
+    if (parts.length === 3 && request.method === "POST")
+      return this.createSession(request)
     if (parts.length === 3 && request.method === "GET") {
       if (this.forbidList) return error(403, "missing scope")
       const trigger = url.searchParams.get("trigger_id")
@@ -596,16 +602,87 @@ export class FakeAnthropic {
     const id = `cse_run${String(this.seq++).padStart(8, "0")}`
     const event = ccr.events[0].data
     this.hiddenFromList.add(id)
+    // As the live API: a routine keeps only sources in the shape the CLI
+    // documents ({git_repository: {url, revision}}), and drops flat ones.
+    const sources = (ccr.session_context.sources as Record<string, any>[])
+      .filter((s) => s && typeof s.git_repository?.url === "string")
+      .map((s) => ({
+        type: "git_repository",
+        url: s.git_repository.url,
+        ...(s.git_repository.revision
+          ? { revision: s.git_repository.revision }
+          : {}),
+      }))
     this.addSession(id, {
-      title: routine.name,
+      title: `⚡ ${routine.name}`,
       created_at: new Date(this.now()).toISOString(),
       updated_at: new Date(this.now()).toISOString(),
       environment_id: ccr.environment_id ?? ccr.self_hosted_runner_pool_id,
-      config: { sources: ccr.session_context.sources },
+      config: { sources: this.dropSources ? [] : sources },
     })
     this.addEvent(id, event)
     this.routineRuns.set(routine.id, { id, polls: 0 })
     return id
+  }
+
+  /**
+   * A plain start, as the CLI's own create: POST /v1/code/sessions
+   * { title, environment_id, events: [{ payload }], config: { sources,
+   * outcomes } }, answered { session: { id, … } }.
+   */
+  private createSession(request: OutgoingRequest): IncomingResponse {
+    if (this.createFailure)
+      return error(this.createFailure.status, this.createFailure.message)
+    const body = JSON.parse(request.body ?? "{}") as Record<string, any>
+    for (const key of Object.keys(body))
+      if (
+        ![
+          "title",
+          "environment_id",
+          "self_hosted_runner_pool_id",
+          "events",
+          "config",
+        ].includes(key)
+      )
+        return error(400, `unknown field ${key}`)
+    const wanted = body.self_hosted_runner_pool_id ?? body.environment_id
+    const event = body.events?.[0]?.payload
+    if (
+      typeof body.title !== "string" ||
+      !this.environments.some(
+        (e) => (e.environment_id ?? e.pool_id) === wanted,
+      ) ||
+      !Array.isArray(body.config?.sources) ||
+      !Array.isArray(body.config?.outcomes) ||
+      body.events.length !== 1 ||
+      Object.keys(body.events[0]).join() !== "payload" ||
+      event?.type !== "user" ||
+      event.session_id !== "" ||
+      event.parent_tool_use_id !== null ||
+      typeof event.message?.content !== "string"
+    )
+      return error(400, "not a session")
+    this.created.push({ body, headers: request.headers })
+    const id = `cse_new${String(this.seq++).padStart(8, "0")}`
+    this.addSession(id, {
+      title: body.title,
+      created_at: new Date(this.now()).toISOString(),
+      updated_at: new Date(this.now()).toISOString(),
+      environment_id: wanted,
+      config: {
+        sources: this.dropSources
+          ? []
+          : (body.config.sources as Record<string, any>[]).filter(
+              (s) => s.type === "git_repository" && typeof s.url === "string",
+            ),
+        outcomes: body.config.outcomes,
+      },
+    })
+    this.addEvent(id, event)
+    return json(200, {
+      deduplicated: false,
+      session: this.sessions.get(id)!.record,
+    })
   }
 
   /** Puts a permission prompt on a session, as a worker waiting on one. */
