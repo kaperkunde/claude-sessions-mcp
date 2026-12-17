@@ -25,3 +25,39 @@ export function checkStart(repo: string, task: string, branch: string): void {
   if (!BRANCH.test(branch))
     throw new StartRefusal("branch is a branch name, like main.")
 }
+
+/** The most extra repositories a session starts with. */
+export const MAX_EXTRA_REPOS = 10
+
+/**
+ * The repositories a session starts with: the main one first, on its
+ * branch, then each extra one on its default branch, without repeats
+ * (GitHub names are compared without case).
+ */
+export function startRepos(
+  repo: string,
+  branch: string,
+  extra: string[],
+): { repo: string; branch?: string }[] {
+  if (extra.length > MAX_EXTRA_REPOS)
+    throw new StartRefusal(
+      `extra_repos takes at most ${MAX_EXTRA_REPOS} repositories.`,
+    )
+  const seen = new Set([repo.toLowerCase()])
+  const repos: { repo: string; branch?: string }[] = [{ repo, branch }]
+  for (const r of extra) {
+    if (!GITHUB_REPO.test(r))
+      throw new StartRefusal(
+        `extra_repos holds GitHub repositories as owner/name: ${JSON.stringify(r).slice(0, 80)} is not one.`,
+      )
+    if (seen.has(r.toLowerCase())) continue
+    seen.add(r.toLowerCase())
+    repos.push({ repo: r })
+  }
+  return repos
+}
+
+/** A title from the task: its first words on one line. */
+export function taskTitle(task: string): string {
+  return task.replace(/\s+/g, " ").trim().slice(0, 75)
+}

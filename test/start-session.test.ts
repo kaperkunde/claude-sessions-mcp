@@ -24,6 +24,17 @@ type Routine = {
 }
 
 const START = { repo: "kaperkunde/pcp", task: "go" }
+/** Whether a call is refused, by its input's checks or by the tool. */
+const refused = async (
+  s: ReturnType<typeof setup>,
+  args: Record<string, unknown>,
+) => {
+  try {
+    return (await s.call("start_session", args)).isError === true
+  } catch {
+    return true
+  }
+}
 const routine = (s: ReturnType<typeof setup>, n = 0) =>
   s.fake.routines[n] as unknown as Routine
 
@@ -49,9 +60,24 @@ describe("start_session", () => {
       title: task.slice(0, 75),
       environment_id: "env_01DefaultCloud",
       routine_id: expect.stringMatching(/^trig_/),
+      repos: ["kaperkunde/pcp"],
       connectors: ["PCP"],
-      note: null,
+      listed: false,
+      note: expect.stringMatching(/not list it in Recents/),
     })
+    // The run's "⚡ [sessions-mcp] …" title is replaced by the plain one (#8).
+    const renamed = s.fake.requests.filter((r) => r.method === "PUT")
+    expect(renamed.map((r) => [r.path, r.body])).toEqual([
+      [
+        `/v1/code/sessions/${answer.session_id}`,
+        JSON.stringify({ title: task.slice(0, 75) }),
+      ],
+    ])
+    const listed: any = await s.ok("get_session", {
+      session_id: answer.session_id,
+    })
+    expect(listed.session.title).toBe(task.slice(0, 75))
+    expect(listed.session.repos).toEqual(["kaperkunde/pcp"])
     const posts = s.fake.requests.filter((r) => r.method === "POST")
     expect(posts.map((r) => r.path)).toEqual([
       "/v1/code/triggers",
@@ -72,19 +98,104 @@ describe("start_session", () => {
     expect(s.cliRuns()).toHaveLength(0)
   })
 
-  it("passes the repository, branch and the account's cloud environment on", async () => {
+  it("passes the repository, branch, extra repositories and the account's cloud environment on, in the shape a routine keeps (#9)", async () => {
     const s = setup()
-    await s.ok("start_session", { ...START, branch: "develop" })
+    const answer = await s.ok("start_session", {
+      ...START,
+      branch: "develop",
+      extra_repos: [
+        "kaperkunde/common-public",
+        "kaperkunde/legal",
+        "KaperKunde/PCP",
+        "kaperkunde/legal",
+      ],
+    })
     const ccr = routine(s).job_config.ccr
     expect(ccr.environment_id).toBe("env_01DefaultCloud")
     expect(ccr.session_context.sources).toEqual([
       {
-        type: "git_repository",
-        url: "https://github.com/kaperkunde/pcp",
-        revision: "develop",
+        git_repository: {
+          url: "https://github.com/kaperkunde/pcp",
+          revision: "refs/heads/develop",
+        },
       },
+      {
+        git_repository: { url: "https://github.com/kaperkunde/common-public" },
+      },
+      { git_repository: { url: "https://github.com/kaperkunde/legal" } },
     ])
     expect(ccr.session_context.outcomes).toEqual([
+      {
+        git_repository: {
+          git_info: {
+            repo: "kaperkunde/pcp",
+            branches: [expect.stringMatching(/^claude\/task-[0-9a-f]{6}$/)],
+          },
+        },
+      },
+    ])
+    expect(answer.repos).toEqual([
+      "kaperkunde/pcp",
+      "kaperkunde/common-public",
+      "kaperkunde/legal",
+    ])
+  })
+
+  it("fails loudly, naming the session, when a repository did not get attached", async () => {
+    const s = setup()
+    s.fake.dropSources = true
+    const text = errorText(
+      await s.call("start_session", {
+        ...START,
+        extra_repos: ["kaperkunde/legal"],
+      }),
+    )
+    expect(text).toMatch(/cse_run\d+/)
+    expect(text).toMatch(/kaperkunde\/pcp, kaperkunde\/legal are not attached/)
+    expect(text).toMatch(/it has no repository/)
+    expect(text).toMatch(/trig_/)
+    // It started all the same: list_sessions still finds it.
+    const { sessions }: any = await s.ok("list_sessions", {})
+    expect(sessions.some((x: any) => /^cse_run/.test(x.id))).toBe(true)
+  })
+
+  it("with connectors: false starts the owner's own session straight away, listed, with no routine", async () => {
+    const s = setup()
+    const answer = await s.ok("start_session", {
+      ...START,
+      task: "Build the thing\nwith care",
+      title: "Honne build",
+      extra_repos: ["kaperkunde/legal"],
+      connectors: false,
+    })
+    expect(s.fake.routines).toHaveLength(0)
+    expect(
+      s.fake.requests.some(
+        (r) =>
+          r.path.startsWith("/v1/mcp_servers") || r.path.includes("trigger"),
+      ),
+    ).toBe(false)
+    expect(s.fake.created).toHaveLength(1)
+    const { body, headers } = s.fake.created[0]!
+    expect(headers["anthropic-beta"]).toBe("ccr-byoc-2025-07-29")
+    expect(headers["anthropic-client-platform"]).toBe("claude_code_cli")
+    expect(body.title).toBe("Honne build")
+    expect(body.environment_id).toBe("env_01DefaultCloud")
+    expect(body.events[0].payload).toMatchObject({
+      type: "user",
+      session_id: "",
+      parent_tool_use_id: null,
+      message: { role: "user", content: "Build the thing\nwith care" },
+    })
+    expect(body.config.sources).toEqual([
+      {
+        type: "git_repository",
+        url: "https://github.com/kaperkunde/pcp",
+        revision: "refs/heads/main",
+      },
+      { type: "git_repository", url: "https://github.com/kaperkunde/legal" },
+    ])
+    expect(body.config.outcomes).toEqual([
       {
         type: "git_repository",
         git_info: {
@@ -94,6 +205,85 @@ describe("start_session", () => {
         },
       },
     ])
+    expect(answer).toEqual({
+      session_id: expect.stringMatching(/^cse_new\d+$/),
+      url: `https://claude.ai/code/${answer.session_id}`,
+      title: "Honne build",
+      environment_id: "env_01DefaultCloud",
+      routine_id: null,
+      repos: ["kaperkunde/pcp", "kaperkunde/legal"],
+      connectors: [],
+      listed: true,
+      note: null,
+    })
+    // Listed by the plain list, not as a routine's.
+    const { sessions }: any = await s.ok("list_sessions", {})
+    expect(sessions.find((x: any) => x.id === answer.session_id)).toMatchObject(
+      {
+        title: "Honne build",
+        routine_id: null,
+      },
+    )
+  })
+
+  it("with connectors: false also fails loudly when a repository did not get attached", async () => {
+    const s = setup()
+    s.fake.dropSources = true
+    const text = errorText(
+      await s.call("start_session", { ...START, connectors: false }),
+    )
+    expect(text).toMatch(/Session cse_new\d+ started/)
+    expect(text).toMatch(/kaperkunde\/pcp is not attached/)
+  })
+
+  it("uses the task's first words as the title, and the title given when one is", async () => {
+    const s = setup()
+    const a = await s.ok("start_session", {
+      ...START,
+      task: "  Fix   the\n\ngate  ",
+    })
+    expect(a.title).toBe("Fix the gate")
+    const b = await s.ok("start_session", { ...START, title: " Gate fix " })
+    expect(b.title).toBe("Gate fix")
+    const titles = s.fake.requests
+      .filter((r) => r.method === "PUT")
+      .map((r) => JSON.parse(r.body!).title)
+    expect(titles).toEqual(["Fix the gate", "Gate fix"])
+    // The routine keeps its mark, so list_sessions can find it again.
+    expect(routine(s, 1).name).toBe("[sessions-mcp] go")
+  })
+
+  it("says so when the title could not be set, and still answers the session", async () => {
+    const s = setup({
+      transport: (fake) => async (request) => {
+        if (request.method === "PUT")
+          return { status: 500, headers: {}, body: "{}" }
+        return fake.transport(request)
+      },
+    })
+    const answer = await s.ok("start_session", START)
+    expect(answer.session_id).toMatch(/^cse_run/)
+    expect(answer.note).toMatch(/title could not be set/)
+  })
+
+  it("refuses extra_repos that are not repositories, or too many, and sends nothing", async () => {
+    const s = setup()
+    for (const extra of [
+      ["https://github.com/kaperkunde/legal"],
+      ["kaperkunde/../x"],
+      Array.from({ length: 11 }, (_, i) => `kaperkunde/r${i}`),
+    ]) {
+      expect(
+        await refused(s, { ...START, extra_repos: extra }),
+        JSON.stringify(extra),
+      ).toBe(true)
+    }
+    for (const title of ["a\u202eb", "line\nbreak", "   "]) {
+      expect(await refused(s, { ...START, title }), JSON.stringify(title)).toBe(
+        true,
+      )
+    }
+    expect(s.fake.requests.filter((r) => r.method === "POST")).toHaveLength(0)
   })
 
   it("attaches the connectors with sanitized, unique names, across pages, skipping the ones it cannot", async () => {
@@ -508,5 +698,60 @@ describe("connectorUuid", () => {
     expect(connectorUuid("mcpsrv_01I0O0l")).toBeNull()
     expect(connectorUuid(`mcpsrv_01${"z".repeat(40)}`)).toBeNull()
     expect(connectorUuid(42)).toBeNull()
+  })
+})
+
+describe("add_session_repos", () => {
+  const ID = "cse_0123456789abcdef"
+
+  it("asks the session to attach the repositories it lacks, with its own add_repo", async () => {
+    const s = setup()
+    s.fake.addSession(ID)
+    const answer = await s.ok("add_session_repos", {
+      session_id: ID,
+      repos: [
+        "kaperkunde/legal",
+        "KaperKunde/pcp",
+        "kaperkunde/common-public",
+        "kaperkunde/legal",
+      ],
+    })
+    expect(answer.requested).toEqual([
+      "kaperkunde/legal",
+      "kaperkunde/common-public",
+    ])
+    expect(answer.already_attached).toEqual(["kaperkunde/pcp"])
+    expect(answer.note).toMatch(/approve/)
+    const posts = s.fake.requests.filter(
+      (r) => r.method === "POST" && r.path.endsWith("/events"),
+    )
+    expect(posts).toHaveLength(1)
+    const event = JSON.parse(posts[0]!.body!).events[0]
+    expect(event.event_type).toBe("user")
+    expect(event.payload.message.content).toMatch(
+      /kaperkunde\/legal, kaperkunde\/common-public.*add_repo/s,
+    )
+  })
+
+  it("sends nothing when the session has them all", async () => {
+    const s = setup()
+    s.fake.addSession(ID)
+    const answer = await s.ok("add_session_repos", {
+      session_id: ID,
+      repos: ["kaperkunde/PCP"],
+    })
+    expect(answer.requested).toEqual([])
+    expect(s.fake.requests.filter((r) => r.method === "POST")).toHaveLength(0)
+  })
+
+  it("refuses what is not a repository, and sends nothing", async () => {
+    const s = setup()
+    s.fake.addSession(ID)
+    const result = await s.call("add_session_repos", {
+      session_id: ID,
+      repos: ["https://github.com/kaperkunde/legal"],
+    })
+    expect(errorText(result)).toMatch(/owner\/name/)
+    expect(s.fake.requests.filter((r) => r.method === "POST")).toHaveLength(0)
   })
 })
