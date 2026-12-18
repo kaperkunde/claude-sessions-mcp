@@ -7,6 +7,7 @@ import {
   API_VERSION,
   MCP_SERVERS_BETA,
   TRIGGERS_BETA,
+  USAGE_BETA,
 } from "../src/api.ts"
 import { CLIENT_ID } from "../src/credentials.ts"
 import type {
@@ -92,6 +93,27 @@ export class FakeAnthropic {
   sessions = new Map<string, FakeSession>()
   /** Creating a routine answers this status and message instead. */
   createFailure: { status: number; message: string } | undefined
+  /** What the plan usage endpoint answers (the CLI's /usage reads it). */
+  usage: Record<string, unknown> = {
+    five_hour: {
+      utilization: 42,
+      resets_at: "2026-12-18T14:00:00.000000+00:00",
+    },
+    seven_day: { utilization: 18.4, resets_at: "2026-12-21T09:00:00+00:00" },
+    seven_day_opus: null,
+    seven_day_sonnet: {
+      utilization: 7,
+      resets_at: "2026-12-21T09:00:00+00:00",
+    },
+    extra_usage: {
+      is_enabled: false,
+      monthly_limit: null,
+      used_credits: null,
+      utilization: null,
+    },
+  }
+  /** The usage endpoint answers this status and message instead. */
+  usageFailure: { status: number; message: string } | undefined
   environments: Record<string, unknown>[] = [
     {
       kind: "anthropic_cloud",
@@ -260,15 +282,23 @@ export class FakeAnthropic {
     const url = new URL(request.path, "https://api.invalid")
     // As the live API: a beta the path does not take is answered 404.
     const wantBeta =
-      url.pathname === "/v1/mcp_servers"
-        ? MCP_SERVERS_BETA
-        : url.pathname.startsWith("/v1/code/triggers") ||
-            (url.pathname === "/v1/code/sessions" &&
-              url.searchParams.has("trigger_id"))
-          ? TRIGGERS_BETA
-          : API_BETA
+      url.pathname === "/api/oauth/usage"
+        ? USAGE_BETA
+        : url.pathname === "/v1/mcp_servers"
+          ? MCP_SERVERS_BETA
+          : url.pathname.startsWith("/v1/code/triggers") ||
+              (url.pathname === "/v1/code/sessions" &&
+                url.searchParams.has("trigger_id"))
+            ? TRIGGERS_BETA
+            : API_BETA
     if (h["anthropic-beta"] !== wantBeta) return error(404, "not found")
     if (h["x-organization-uuid"] !== ORG) return error(403, "organization")
+    if (url.pathname === "/api/oauth/usage") {
+      if (request.method !== "GET") return error(405, "method")
+      if (this.usageFailure)
+        return error(this.usageFailure.status, this.usageFailure.message)
+      return json(200, this.usage)
+    }
     if (url.pathname === "/v1/mcp_servers") {
       if (request.method !== "GET") return error(405, "method")
       if (this.connectorsFailure)

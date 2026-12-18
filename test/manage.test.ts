@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 
+import { toolSpecs } from "../src/tools.ts"
+
 import { errorText, setup } from "./helpers.ts"
 
 /** The tools added for managing sessions, each against the fake API. */
@@ -364,5 +366,104 @@ describe("environments", () => {
     expect(s.fake.requests.at(-1)!.path).toBe(
       "/v1/environment_providers?limit=50",
     )
+  })
+})
+
+describe("plan_usage", () => {
+  it("answers a line to read aloud and the windows as structured content", async () => {
+    const s = setup()
+    const result = await s.call("plan_usage")
+    expect(result.isError).toBeFalsy()
+    expect((result.content[0] as { text: string }).text).toBe(
+      "5-hour block: 42% used, resets at 14:00 UTC; weekly: 18.4% used, resets Monday 09:00 UTC; weekly, Sonnet: 7% used, resets Monday 09:00 UTC",
+    )
+    expect(result.structuredContent).toMatchObject({
+      five_hour: {
+        key: "five_hour",
+        used_percent: 42,
+        resets_at: "2026-12-18T14:00:00.000Z",
+      },
+      weekly: [
+        { key: "seven_day", used_percent: 18.4 },
+        { key: "seven_day_sonnet", used_percent: 7 },
+      ],
+      extra_usage: { enabled: false, used_percent: null },
+    })
+    const request = s.fake.requests.at(-1)!
+    expect(request.method).toBe("GET")
+    expect(request.path).toBe("/api/oauth/usage")
+  })
+
+  it("is read-only and states all four annotations", () => {
+    const spec = toolSpecs(setup().deps).find((t) => t.name === "plan_usage")!
+    expect(spec.annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    })
+  })
+
+  it("names extra usage and per-model limits the plan has", async () => {
+    const s = setup()
+    s.fake.usage = {
+      five_hour: { utilization: 100, resets_at: "2026-12-18T09:05:00Z" },
+      seven_day: { utilization: 61, resets_at: "2026-12-23T00:00:00Z" },
+      seven_day_opus: { utilization: 30.25, resets_at: null },
+      extra_usage: {
+        is_enabled: true,
+        monthly_limit: 5000,
+        used_credits: 1250,
+        utilization: 25,
+      },
+    }
+    const answer = await s.ok("plan_usage")
+    expect(answer.summary).toBe(
+      "5-hour block: 100% used, resets at 09:05 UTC; weekly: 61% used, resets Wednesday 00:00 UTC; weekly, Opus: 30.3% used, no reset time given; extra usage: 25% of its limit used",
+    )
+    expect(answer.extra_usage).toEqual({
+      enabled: true,
+      used_percent: 25,
+      used_credits: 1250,
+      monthly_limit: 5000,
+    })
+  })
+
+  it("says so when the account has no plan usage", async () => {
+    const s = setup()
+    s.fake.usage = {}
+    expect(errorText(await s.call("plan_usage"))).toMatch(
+      /only shown for subscription plans/,
+    )
+  })
+
+  it("renews an expired sign-in, and never shows or logs a token", async () => {
+    const s = setup()
+    s.fake.force401 = 1
+    const result = await s.call("plan_usage")
+    expect(result.isError).toBeFalsy()
+    const shown = JSON.stringify(result)
+    expect(shown).not.toContain(s.fake.accessToken)
+    expect(shown).not.toContain(s.fake.refreshToken)
+    expect(s.lines.join("\n")).not.toContain(s.fake.accessToken)
+  })
+
+  it("asks for a new sign-in when the login is refused or gone", async () => {
+    const s = setup()
+    s.fake.force401 = 2
+    expect(errorText(await s.call("plan_usage"))).toMatch(/Sign in again/)
+    const out = setup()
+    out.fake.revoked = true
+    expect(errorText(await out.call("plan_usage"))).toMatch(/sign in|login/i)
+  })
+
+  it("explains a 403 and an unusable answer", async () => {
+    const s = setup()
+    s.fake.usageFailure = { status: 403, message: "scope requirement" }
+    expect(errorText(await s.call("plan_usage"))).toMatch(
+      /user:profile scope.*login_start/,
+    )
+    s.fake.usageFailure = { status: 429, message: "slow down" }
+    expect(errorText(await s.call("plan_usage"))).toMatch(/Too many requests/)
   })
 })

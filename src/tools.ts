@@ -52,6 +52,7 @@ import {
 import type { Logger } from "./log.ts"
 import { withRoutineSessions } from "./routine-sessions.ts"
 import type { StartedLog } from "./started.ts"
+import { parsePlanUsage, usageLine } from "./usage.ts"
 
 /**
  * The tools. Reading: list_sessions, get_session, session_status (newest
@@ -98,6 +99,8 @@ export type ToolSpec = {
   output: z.ZodObject
   annotations: Annotations
   run(args: Record<string, unknown>): Promise<Record<string, unknown>>
+  /** The answer's text, where it is not the JSON itself (a line to read aloud). */
+  text?(value: Record<string, unknown>): string
 }
 
 /** A refusal the assistant can act on: answered as a tool error. */
@@ -2100,6 +2103,59 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     },
   }
 
+  const WindowView = z.object({
+    key: z.string().describe("The API's name for the window."),
+    label: z.string().describe("What the window is."),
+    used_percent: z.number().describe("Percent of the window used, 0 to 100."),
+    resets_at: z
+      .string()
+      .nullable()
+      .describe("When it resets, an ISO 8601 time in UTC."),
+  })
+
+  const planUsage: ToolSpec = {
+    name: "plan_usage",
+    title: "Claude plan usage",
+    description:
+      "Show the Claude plan usage of the signed-in claude.ai account, as /usage in Claude Code and claude.ai's usage page do: percent of the 5-hour block used and when it resets, each weekly limit's percent used and reset time, and extra usage. Read only; answers a short line to read aloud and the numbers as structured content.",
+    input: z.strictObject({}),
+    output: z.object({
+      summary: z.string().describe("One line to read aloud, in UTC times."),
+      five_hour: WindowView.nullable().describe("The current 5-hour block."),
+      weekly: z
+        .array(WindowView)
+        .describe("The weekly limits: all models first, then any per model."),
+      extra_usage: z
+        .object({
+          enabled: z.boolean().describe("Whether extra usage is on."),
+          used_percent: z
+            .number()
+            .nullable()
+            .describe("Percent of its monthly limit used."),
+          used_credits: z
+            .number()
+            .nullable()
+            .describe("Credits used this month, in cents."),
+          monthly_limit: z
+            .number()
+            .nullable()
+            .describe("Its monthly limit in cents; null when unlimited."),
+        })
+        .nullable()
+        .describe("Extra usage, when the plan reports it."),
+    }),
+    annotations: { ...READ },
+    async run() {
+      const usage = parsePlanUsage(await api.planUsage())
+      if (usage.five_hour === null && usage.weekly.length === 0)
+        throw new ToolRefusal(
+          "Claude reported no plan usage for this account: it is only shown for subscription plans (Pro, Max, Team). login_status says the plan.",
+        )
+      return { summary: usageLine(usage), ...usage }
+    },
+    text: (value) => String(value.summary),
+  }
+
   const answerPermission: ToolSpec = {
     name: "answer_permission",
     title: "Answer a Claude Code session's permission prompt",
@@ -2541,6 +2597,7 @@ export function toolSpecs(deps: ToolDeps): ToolSpec[] {
     askSession,
     getAnswer,
     listEnvironments,
+    planUsage,
     sendMessage,
     interruptSession,
     compactSession,
@@ -2571,7 +2628,12 @@ export async function runTool(
   try {
     const value = await spec.run(args)
     return {
-      content: [{ type: "text", text: JSON.stringify(value) }],
+      content: [
+        {
+          type: "text",
+          text: spec.text ? spec.text(value) : JSON.stringify(value),
+        },
+      ],
       structuredContent: value,
     }
   } catch (error) {

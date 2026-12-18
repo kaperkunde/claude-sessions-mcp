@@ -97,7 +97,7 @@ describe("the HTTP side", () => {
     expect(right.status).toBe(200)
   })
 
-  it("lists the twenty tools over MCP, with their annotations", async () => {
+  it("lists the twenty-one tools over MCP, with their annotations", async () => {
     const { base, fake } = await serve("a-long-enough-token-123")
     const client = new Client({ name: "test", version: "1" })
     await client.connect(
@@ -123,6 +123,7 @@ describe("the HTTP side", () => {
       "login_finish",
       "login_start",
       "login_status",
+      "plan_usage",
       "rename_session",
       "run_command",
       "send_message",

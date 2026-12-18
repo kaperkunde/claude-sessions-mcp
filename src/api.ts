@@ -19,6 +19,8 @@ export const API_BETA = "ccr-byoc-2025-07-29"
 export const MCP_SERVERS_BETA = "mcp-servers-2025-12-04"
 /** The beta of the routines API (`/v1/code/triggers`, and a routine's runs), as the CLI sends it. */
 export const TRIGGERS_BETA = "ccr-triggers-2026-01-30"
+/** The beta of the plan usage endpoint (`GET /api/oauth/usage`), as the CLI's /usage sends it. */
+export const USAGE_BETA = "oauth-2025-04-20"
 
 /**
  * The `anthropic-client-platform` the CLI itself sends on its sessions API
@@ -73,7 +75,7 @@ function apiMessage(body: string): string | undefined {
 function failure(
   status: number,
   body: string,
-  kind: "session" | "events" | "create",
+  kind: "session" | "events" | "create" | "usage",
 ): ApiError {
   const said = apiMessage(body)
   const suffix = said ? ` (${said})` : ""
@@ -96,6 +98,11 @@ function failure(
         )
     }
   }
+  if (kind === "usage" && status === 403)
+    return new ApiError(
+      status,
+      `Claude would not show the plan usage (403)${suffix}. The sign-in may lack the user:profile scope, or the account has no subscription plan: sign in again with login_start.`,
+    )
   switch (status) {
     case 403:
       return new ApiError(
@@ -147,7 +154,7 @@ export class SessionsApi {
       timeoutMs?: number
       accept?: number[]
       beta?: string
-      kind?: "session" | "events" | "create"
+      kind?: "session" | "events" | "create" | "usage"
       clientPlatform?: string
     } = {},
   ): Promise<{ status: number; data: unknown }> {
@@ -595,6 +602,21 @@ export class SessionsApi {
       after = body.last_id
     }
     return all
+  }
+
+  /**
+   * The plan's usage windows (`GET /api/oauth/usage`, what the CLI's /usage
+   * and claude.ai's usage page read): the 5-hour block, the weekly limits
+   * and extra usage, as the API names them. Parsed by the caller.
+   */
+  async planUsage(): Promise<Record<string, unknown>> {
+    const { data } = await this.call("GET", "/api/oauth/usage", undefined, {
+      beta: USAGE_BETA,
+      kind: "usage",
+    })
+    return data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : {}
   }
 
   /** The cloud environments the account can start sessions in. */

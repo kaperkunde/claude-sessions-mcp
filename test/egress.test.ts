@@ -99,6 +99,9 @@ describe("egress", () => {
     ["api", "/v1/code/sessions/cse_1/delete"],
     ["api", "/v1/code/sessions/cse_1/archive/x"],
     ["api", "/v1/environment_providers/x"],
+    ["api", "/api/oauth/usage?x=1"],
+    ["api", "/api/oauth/usage/x"],
+    ["api", "/api/oauth/profile"],
     ["api", "/v1/code/triggers/trig_1/delete"],
     ["api", "/v1/code/triggers/trig_1/run/x"],
     ["api", "/v1/mcp_servers/x"],
@@ -147,6 +150,7 @@ describe("egress", () => {
       ),
     ).toBe(true)
     expect(safePath("api", "/v1/environment_providers?limit=50")).toBe(true)
+    expect(safePath("api", "/api/oauth/usage")).toBe(true)
     expect(safePath("api", "/v1/mcp_servers?limit=1000&page=2")).toBe(true)
     expect(safePath("api", "/v1/code/triggers")).toBe(true)
     expect(safePath("api", "/v1/code/triggers/trig_01Abc")).toBe(true)
