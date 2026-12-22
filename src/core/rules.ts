@@ -35,6 +35,14 @@ export const GET_ANSWER_MAX_SECONDS = 300
 /** How many answered prompts are remembered. */
 export const MAX_ANSWERED = 1000
 
+/** Control and format characters: a title is one line that shows. */
+const UNSEEN = /[\p{Cc}\p{Cf}]/u
+
+/** Whether a title is one line of visible characters. */
+export function isTitle(value: string): boolean {
+  return !UNSEEN.test(value) && value.trim().length > 0
+}
+
 /**
  * A slash command as run_command takes it: one line, no control or format
  * characters, a name right after the slash.
