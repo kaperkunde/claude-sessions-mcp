@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { sessionIdOf } from "../src/api.ts"
+import { sessionIdOf } from "../src/backends/subscription/api.ts"
 import {
   answerOf,
   clean,
@@ -8,7 +8,7 @@ import {
   itemOf,
   stateOf,
   typeOf,
-} from "../src/events.ts"
+} from "../src/backends/subscription/events.ts"
 
 const wrap = (payload: Record<string, unknown>, seq = 1) => ({
   event_type: payload.type,

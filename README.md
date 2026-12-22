@@ -612,6 +612,24 @@ pnpm install
 pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build
 ```
 
+The source is split where the sessions come from:
+
+- `src/core/`: what any backend shares: the types, the rules (what is
+  cut or withheld, that a prompt is answered once, limits) and the
+  `SessionBackend` interface. Its optional members are capabilities: a
+  backend without one has no such tool.
+- `src/mcp/`: the tools, over that interface. A backend may add tools of
+  its own, listed after them.
+- `src/backends/subscription/`: this service's backend, the sessions API
+  on your claude.ai login, with the three sign-in tools as its own.
+- `src/`: the service around them: `tools.ts` puts the two together;
+  `http.ts`, `egress.ts`, `cli.ts`, `credentials.ts`, `config.ts`.
+
+`test/contract/` holds what any backend has to do, run against one in
+memory and against the subscription backend. `test/tools-list.json` is
+what `tools/list` answers; `test/tools-list.test.ts` says how to write it
+again after a change that is meant.
+
 The tests never reach Anthropic. They run against an in-process fake of
 the sessions API and the token address (`test/fake-api.ts`), which checks
 the headers, expires tokens, rotates the refresh token and revokes the

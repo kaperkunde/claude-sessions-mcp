@@ -1,7 +1,9 @@
+import { Refusal } from "./errors.ts"
+
 /** What start_session checks before anything is sent. */
 
 /** A failure the assistant can act on: answered as a tool error. */
-export class StartRefusal extends Error {
+export class StartRefusal extends Refusal {
   override name = "StartRefusal"
 }
 

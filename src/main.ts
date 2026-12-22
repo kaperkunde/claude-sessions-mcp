@@ -1,6 +1,6 @@
 import { accessSync, constants, mkdirSync } from "node:fs"
 
-import { SessionsApi } from "./api.ts"
+import { SessionsApi } from "./backends/subscription/api.ts"
 import { Cli } from "./cli.ts"
 import { ConfigError, loadConfig } from "./config.ts"
 import { Credentials } from "./credentials.ts"
@@ -8,7 +8,7 @@ import { httpsTransport } from "./egress.ts"
 import { createMcpHttpServer } from "./http.ts"
 import { createLogger } from "./log.ts"
 import { Serial } from "./serial.ts"
-import { StartedLog } from "./started.ts"
+import { StartedLog } from "./backends/subscription/started.ts"
 
 /**
  * Starts the service: reads the environment, checks the CLI's config

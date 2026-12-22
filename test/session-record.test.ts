@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { sessionRecord } from "../src/api.ts"
+import { sessionRecord } from "../src/backends/subscription/api.ts"
 
 describe("sessionRecord", () => {
   it("unwraps one session's record as the API answers it", () => {

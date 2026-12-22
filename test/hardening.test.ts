@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events"
 import { describe, expect, it } from "vitest"
 
 import { EgressError, httpsTransport } from "../src/egress.ts"
-import { itemOf } from "../src/events.ts"
+import { itemOf } from "../src/backends/subscription/events.ts"
 import { errorText, GOOD_CODE, setup } from "./helpers.ts"
 
 /** The review's findings on c22e9da, each pinned by a test. */

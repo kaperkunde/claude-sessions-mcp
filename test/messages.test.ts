@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { EgressError } from "../src/egress.ts"
-import { itemOf, messageOf } from "../src/events.ts"
+import { itemOf, messageOf } from "../src/backends/subscription/events.ts"
 import { MESSAGE_SCAN_PAGES, POLL_PAGE, timeOf } from "../src/tools.ts"
 import { setup } from "./helpers.ts"
 

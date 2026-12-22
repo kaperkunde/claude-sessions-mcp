@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 
+import { Refusal } from "./core/errors.ts"
 import type { Credentials } from "./credentials.ts"
 import { SIGN_IN_HOSTS } from "./egress.ts"
 import type { Logger } from "./log.ts"
@@ -23,7 +24,7 @@ export const LOGIN_FINISH_MS = 60_000
 export const MAX_OUTPUT_BYTES = 256 * 1024
 
 /** A failure the assistant can act on: answered as a tool error. */
-export class CliRefusal extends Error {
+export class CliRefusal extends Refusal {
   override name = "CliRefusal"
 }
 

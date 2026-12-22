@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { API_BETA, API_VERSION } from "../src/api.ts"
+import { API_BETA, API_VERSION } from "../src/backends/subscription/api.ts"
 import { toolSpecs } from "../src/tools.ts"
 import { ORG } from "./fake-api.ts"
 import { errorText, setup } from "./helpers.ts"

@@ -3,12 +3,15 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { ROUTINE_MARK } from "../src/api.ts"
+import { ROUTINE_MARK } from "../src/backends/subscription/api.ts"
 import {
   LOOKUP_CONCURRENCY,
   MAX_ROUTINE_LOOKUPS,
-} from "../src/routine-sessions.ts"
-import { MAX_STARTED, STARTED_FILE } from "../src/started.ts"
+} from "../src/backends/subscription/routine-sessions.ts"
+import {
+  MAX_STARTED,
+  STARTED_FILE,
+} from "../src/backends/subscription/started.ts"
 import { setup } from "./helpers.ts"
 
 type Listed = { id: string; routine_id: string | null; updated_at: string }

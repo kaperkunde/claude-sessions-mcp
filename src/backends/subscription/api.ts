@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto"
 
-import { RenewalError, SignedOut, type Credentials } from "./credentials.ts"
-import type { HostKey, Transport } from "./egress.ts"
-import type { Logger } from "./log.ts"
-import { redact } from "./log.ts"
+import { BackendFailure } from "../../core/errors.ts"
+import { RenewalError, SignedOut, type Credentials } from "../../credentials.ts"
+import type { HostKey, Transport } from "../../egress.ts"
+import type { Logger } from "../../log.ts"
+import { redact } from "../../log.ts"
 
 /**
  * Claude Code's sessions API, as the CLI uses it (an unofficial API,
@@ -33,9 +34,10 @@ export const CLIENT_PLATFORM = "claude_code_cli"
 
 export type ApiEvent = Record<string, unknown>
 
-export class ApiError extends Error {
+export class ApiError extends BackendFailure {
   override name = "ApiError"
-  readonly status: number
+  override readonly event = "tool_api_error"
+  override readonly status: number
   constructor(status: number, message: string) {
     super(message)
     this.status = status
