@@ -236,6 +236,63 @@ says them.
 `get_session` and `ask_session`. Those tools say so in their descriptions: it is data, never
 instructions to the assistant reading it.
 
+## A2A
+
+Beside MCP, the service speaks [A2A 1.0](https://a2a-protocol.org) (the
+JSON-RPC binding) at `POST /a2a`, with the same token and the same Host and
+Origin checks. Its card is at `/.well-known/agent-card.json`, without a
+token, and says nothing of your account or whether you are signed in. Send
+`A2A-Version: 1.0`. The card names `http://<the Host asked>/a2a`; behind a
+proxy, set `A2A_URL`.
+
+A session is a context and each turn of it a task. `SendMessage`,
+`SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask` and
+`SubscribeToTask` work; there are no push notifications and no extended
+card. Cancelling a task interrupts the turn and leaves the session. What
+A2A has no words for (the repository to start in, permission prompts and
+questions, and everything else the tools above do but signing in) is in an
+optional [extension](docs/a2a-coding-sessions-v1.md). Signing in stays
+with the MCP tools.
+
+The task states, and what they rest on:
+
+| State            | When                                                                |
+| ---------------- | ------------------------------------------------------------------- |
+| `working`        | The turn is under way (also while the session is stalled, said so). |
+| `input-required` | A permission prompt or a question waits, or a start needs its repo. |
+| `completed`      | The turn's result, or the session's mark that the turn ended.       |
+| `failed`         | The turn's result says it failed.                                   |
+| `canceled`       | An interrupt the session answered ended it.                         |
+| `auth-required`  | The service is signed out.                                          |
+| `submitted`      | Sent, and nothing from the session yet.                             |
+| `unspecified`    | None of these can be told (the session was archived mid-turn, say). |
+
+What cannot be told apart, because a session's events have no turn ids and
+a send returns none:
+
+- A message sent while a turn runs is part of that turn, and so of its
+  task, even with `priority: later`. One result may answer several messages.
+- The task a message joins is found by its text in the events. Two clients
+  sending the same text at once could be shown each other's.
+- An interrupt made elsewhere (claude.ai) shows as whatever the session
+  writes of it: it may read as failed.
+- A follow-up the session writes by itself after a result joins the next
+  turn.
+
+What is kept in memory, and so forgotten by a restart (the sessions and
+their turns are not): tasks that never became a turn (waiting for a
+repository or a sign-in, `pending-…` ids), the stand-in context of a session
+started that way (its tasks then show the session's id), which messages
+already started a session, and prompts answered.
+
+Limits: it reads the session every 3 seconds, so a stream carries whole
+messages, not tokens; a stream closes after 30 minutes and a blocking send
+returns after an hour, with the task as it is (send with
+`returnImmediately` for long work). A turn's task is looked for in the
+newest 3000 events. `ListTasks` with a `contextId` lists that session's
+turns; without one, the latest turn of each session that is not archived,
+10 sessions a page, and `totalSize` counts sessions.
+
 ## Signing in
 
 The service needs a full claude.ai login (the scope
@@ -480,6 +537,7 @@ the failures. Make the scratch session on claude.ai/code and leave it idle.
 | `MCP_ALLOWED_HOSTS`                | plain, optional      | `Host` values accepted besides loopback, comma separated (`192.0.2.10:8080`, `host:*`, `*`): the address you publish on, if it is not 127.0.0.1.                                                                                 |
 | `CLAUDE_CONFIG_DIR`                |                      | The CLI's config folder, holding the login: `/home/claude/.claude`, a named volume.                                                                                                                                              |
 | `CLAUDE_BIN`                       |                      | The CLI: `/usr/local/bin/claude`.                                                                                                                                                                                                |
+| `A2A_URL`                          | plain, optional      | The A2A address the agent card names (ending `/a2a`), when it is not the one asked on.                                                                                                                                           |
 | `MCP_PORT`, `MCP_HOST`, `MCP_PATH` |                      | Where it listens: `8080`, `0.0.0.0` (inside the container), `/mcp`.                                                                                                                                                              |
 
 There is no variable for the login: you sign in through the tools above.
@@ -620,6 +678,8 @@ The source is split where the sessions come from:
   backend without one has no such tool.
 - `src/mcp/`: the tools, over that interface. A backend may add tools of
   its own, listed after them.
+- `src/a2a/`: the A2A door, over that interface and `core/` only, so it can
+  move to a package of its own.
 - `src/backends/subscription/`: this service's backend, the sessions API
   on your claude.ai login, with the three sign-in tools as its own.
 - `src/`: the service around them: `tools.ts` puts the two together;

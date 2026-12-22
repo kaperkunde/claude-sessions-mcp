@@ -185,6 +185,23 @@ export type SessionStatus = {
   messagesNote: string | null
   lastEventAt: string | null
   waiting: Waiting
+  /** What tells turns apart beyond `recent`, of the same events read. */
+  turns?: TurnSignals
+}
+
+/**
+ * What a turn's end cannot be read from its items: an interrupt, and a
+ * result that says it failed while naming itself a success.
+ */
+export type TurnSignals = {
+  /** Other marks that a turn ended, after its result or without one. */
+  ends: number[]
+  /** Interrupts asked for, by their request. */
+  interrupts: { seq: number; requestId: string }[]
+  /** The requests the session answered as done; any may be listed. */
+  acknowledged: string[]
+  /** The sequence numbers of results marked as errors. */
+  failed: number[]
 }
 
 /** The answer to a side question, or how far it got. */

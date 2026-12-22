@@ -20,3 +20,18 @@ export class BackendFailure extends Error {
   /** The status the service behind the backend answered, for the log. */
   readonly status?: number
 }
+
+/**
+ * The backend is signed out, so nothing reaches the sessions until its
+ * owner signs in. How that is done is the backend's own business; it may
+ * give the address of its own page for it.
+ */
+export class SignedOut extends BackendFailure {
+  override name = "SignedOut"
+  override readonly event: string = "signed_out"
+  readonly link: string | undefined
+  constructor(message: string, link?: string) {
+    super(message)
+    this.link = link
+  }
+}

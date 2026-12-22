@@ -9,13 +9,16 @@ import { Readable } from "node:stream"
 
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server"
 
+import { createA2aDoor, type A2aDoor } from "./a2a/door.ts"
+import { subscriptionBackend } from "./backends/subscription/backend.ts"
+
 import type { Config } from "./config.ts"
 import type { Logger } from "./log.ts"
-import { registerTools } from "./mcp/tools.ts"
-import { toolSpecs, type ToolDeps } from "./tools.ts"
+import { mcpTools, registerTools } from "./mcp/tools.ts"
+import type { ToolDeps } from "./tools.ts"
 
 /**
- * The MCP side: one HTTP server inside the container (PCP publishes its
+ * The two doors, MCP and A2A, on one HTTP server inside the container (PCP publishes its
  * port on the SSH server's 127.0.0.1 and reaches it through the SSH
  * connection).
  *
@@ -28,6 +31,10 @@ import { toolSpecs, type ToolDeps } from "./tools.ts"
  *   refused. Host and Origin must be well formed and loopback or in
  *   MCP_ALLOWED_HOSTS (DNS rebinding). The request the MCP handler gets is
  *   built on a fixed origin, never from the Host header.
+ * - `POST /a2a` is the A2A door (a2a/door.ts), with the same token and the
+ *   same checks, over the same backend and the same answered prompts.
+ * - `GET /.well-known/agent-card.json` is its public card: no token, the
+ *   same Host and Origin checks, nothing about the account.
  * - Everything else, `/` included, is 404 with no body worth reading.
  * - A request target that is not a path ("http://…", "*", "//…"), or
  *   anything else that throws while a request is read, is 400: nothing a
@@ -39,6 +46,8 @@ import { toolSpecs, type ToolDeps } from "./tools.ts"
 export const SERVER_NAME = "claude-sessions-mcp"
 export const SERVER_VERSION = "0.1.0"
 const MAX_BODY_BYTES = 1024 * 1024
+export const A2A_PATH = "/a2a"
+export const AGENT_CARD_PATH = "/.well-known/agent-card.json"
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"])
 
@@ -130,12 +139,72 @@ async function sendWebResponse(res: ServerResponse, response: Response) {
   body.pipe(res)
 }
 
+/** The body as text, or undefined when it is too long. */
+async function readBody(req: IncomingMessage): Promise<string | undefined> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length
+    // Read to the end all the same, so the refusal can be answered.
+    if (size <= MAX_BODY_BYTES) chunks.push(chunk)
+  }
+  return size > MAX_BODY_BYTES
+    ? undefined
+    : Buffer.concat(chunks).toString("utf8")
+}
+
+async function serveA2a(
+  door: A2aDoor,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+) {
+  if (req.method !== "POST") return plain(res, 405, "Method not allowed")
+  const type = req.headers["content-type"]?.split(";")[0]!.trim().toLowerCase()
+  if (type !== "application/json")
+    return plain(res, 415, "Content-Type is application/json")
+  const gone = new AbortController()
+  res.on("close", () => gone.abort())
+  const body = await readBody(req)
+  if (body === undefined) return plain(res, 413, "Request too large")
+  const header = (name: string) => {
+    const value = req.headers[name]
+    return Array.isArray(value) ? value.join(",") : value
+  }
+  const response = await door.handle({
+    body,
+    version:
+      header("a2a-version") ??
+      url.searchParams.getAll("A2A-Version")[0] ??
+      undefined,
+    extensions: header("a2a-extensions"),
+    signal: gone.signal,
+  })
+  await sendWebResponse(res, response)
+}
+
 export function createMcpHttpServer(
-  config: Pick<Config, "path" | "authToken" | "allowedHosts">,
+  config: Pick<Config, "path" | "authToken" | "allowedHosts" | "a2aUrl">,
   deps: ToolDeps,
   logger: Logger,
 ): Server {
-  const specs = toolSpecs(deps)
+  const backend = subscriptionBackend(deps)
+  // One set for both doors: a prompt is answered once, whichever it was.
+  const answered = new Set<string>()
+  const specs = mcpTools(backend, answered)
+  const door = createA2aDoor({
+    backend,
+    answered,
+    agent: {
+      name: SERVER_NAME,
+      description:
+        "Coding agent sessions that work on GitHub repositories: start one, talk to it, follow it, answer what it asks.",
+      version: SERVER_VERSION,
+    },
+    logger,
+    now: deps.now,
+    sleep: deps.sleep,
+  })
   const handler = createMcpHandler(
     () => {
       const server = new McpServer({
@@ -173,7 +242,9 @@ export function createMcpHttpServer(
       res.end(JSON.stringify({ status: "ok" }))
       return
     }
-    if (url.pathname !== config.path) {
+    const card = url.pathname === AGENT_CARD_PATH
+    const a2a = url.pathname === A2A_PATH
+    if (url.pathname !== config.path && !card && !a2a) {
       plain(res, 404, "Not found")
       return
     }
@@ -199,6 +270,20 @@ export function createMcpHttpServer(
         return
       }
     }
+    if (card) {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        plain(res, 405, "Method not allowed")
+        return
+      }
+      // The Host passed the check above, so it may be named back.
+      const address = config.a2aUrl ?? `http://${host}${A2A_PATH}`
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-cache",
+      })
+      res.end(JSON.stringify(door.card(address, Boolean(config.authToken))))
+      return
+    }
     if (
       config.authToken &&
       !bearerMatches(req.headers.authorization, config.authToken)
@@ -208,6 +293,14 @@ export function createMcpHttpServer(
         "WWW-Authenticate": 'Bearer realm="claude-sessions-mcp"',
       })
       res.end("Unauthorized")
+      return
+    }
+    if (a2a) {
+      serveA2a(door, req, res, url).catch(() => {
+        logger.error("a2a_handler_failed")
+        if (!res.headersSent) plain(res, 500, "Internal error")
+        else res.destroy()
+      })
       return
     }
     handler

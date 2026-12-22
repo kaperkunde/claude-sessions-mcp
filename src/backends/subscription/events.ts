@@ -4,7 +4,7 @@ import {
   MAX_ITEM_CHARS,
   MAX_MESSAGE_CHARS,
 } from "../../core/rules.ts"
-import type { Item, Message, State } from "../../core/types.ts"
+import type { Item, Message, State, TurnSignals } from "../../core/types.ts"
 import { redact } from "../../log.ts"
 import type { ApiEvent } from "./api.ts"
 
@@ -571,4 +571,38 @@ export function unreadablePromptShape(
     metadata: names(obj(session.external_metadata)),
     action: names(pendingCandidates(session)[0]),
   }
+}
+
+/** What tells turns apart beyond the items (core/types.ts TurnSignals). */
+export function turnSignals(events: ApiEvent[]): TurnSignals {
+  const signals: TurnSignals = {
+    ends: [],
+    interrupts: [],
+    acknowledged: [],
+    failed: [],
+  }
+  for (const event of events) {
+    const type = typeOf(event)
+    const payload = payloadOf(event)
+    const seq = event.sequence_num
+    if (type === "control_request") {
+      if (
+        obj(payload.request)?.subtype === "interrupt" &&
+        typeof payload.request_id === "string" &&
+        typeof seq === "number"
+      )
+        signals.interrupts.push({ seq, requestId: payload.request_id })
+    } else if (type === "control_response") {
+      const response = obj(payload.response)
+      const id = response?.request_id ?? payload.request_id
+      if (typeof id === "string" && response?.subtype !== "error")
+        signals.acknowledged.push(id)
+    } else if (type === "prompt_suggestion") {
+      if (typeof seq === "number") signals.ends.push(seq)
+    } else if (type === "result") {
+      if (payload.is_error === true && typeof seq === "number")
+        signals.failed.push(seq)
+    }
+  }
+  return signals
 }
