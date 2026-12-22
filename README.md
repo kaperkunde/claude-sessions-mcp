@@ -50,8 +50,8 @@ pinned in the image and why there is a smoke test to run after updating it
 | `login_start`       | Write       | **blocked**     | Starts the claude.ai sign-in and answers the address you sign in at. PCP's own sign-in page calls it; an assistant asks with PCP's `connect_account`. Changes nothing until it is finished.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `login_finish`      | Write       | **blocked**     | Finishes the sign-in with your code. Only PCP's own sign-in page calls it, with the code you paste there: allowed for that page alone, which goes by no token's level.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
-Read tools state `readOnlyHint: true`, the others `false`; none is
-destructive. Every tool states all four annotations, takes a closed
+Read tools state `readOnlyHint: true`, the others `false`; only
+`run_command` is destructive. Every tool states all four annotations, takes a closed
 snake_case input whose every property is described, and answers JSON as
 `structuredContent` with an output schema.
 

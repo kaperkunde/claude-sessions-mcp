@@ -11,7 +11,8 @@ import { McpServer, createMcpHandler } from "@modelcontextprotocol/server"
 
 import type { Config } from "./config.ts"
 import type { Logger } from "./log.ts"
-import { registerTools, type ToolDeps } from "./tools.ts"
+import { registerTools } from "./mcp/tools.ts"
+import { toolSpecs, type ToolDeps } from "./tools.ts"
 
 /**
  * The MCP side: one HTTP server inside the container (PCP publishes its
@@ -20,7 +21,8 @@ import { registerTools, type ToolDeps } from "./tools.ts"
  *
  * - `GET /health` answers `{"status":"ok"}` and nothing about the login.
  * - The MCP path (`/mcp`) serves MCP over Streamable HTTP, stateless: a
- *   fresh MCP server per request, nothing kept between them. With
+ *   fresh MCP server per request, over one set of tools, so what the
+ *   backend remembers (side questions, prompts answered) stays. With
  *   MCP_AUTH_TOKEN set (the service does not start without it unless
  *   MCP_AUTH=off), a request without `Authorization: Bearer <token>` is
  *   refused. Host and Origin must be well formed and loopback or in
@@ -133,15 +135,14 @@ export function createMcpHttpServer(
   deps: ToolDeps,
   logger: Logger,
 ): Server {
-  // One memory of answered prompts for every request's tool set.
-  const shared: ToolDeps = { ...deps, answered: deps.answered ?? new Set() }
+  const specs = toolSpecs(deps)
   const handler = createMcpHandler(
     () => {
       const server = new McpServer({
         name: SERVER_NAME,
         version: SERVER_VERSION,
       })
-      registerTools(server, shared)
+      registerTools(server, specs, deps.logger)
       return server
     },
     {

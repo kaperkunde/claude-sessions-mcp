@@ -30,6 +30,17 @@ async function serve(authToken?: string) {
   return { base: `http://127.0.0.1:${port}`, fake: s.fake, lines: s.lines }
 }
 
+async function mcpClient(base: string, token: string) {
+  const client = new Client({ name: "test", version: "1" })
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }),
+  )
+  closers.unshift(() => client.close())
+  return client
+}
+
 const initialize = JSON.stringify({
   jsonrpc: "2.0",
   id: 1,
@@ -143,6 +154,35 @@ describe("the HTTP side", () => {
     expect(status.structuredContent).toMatchObject({ signed_in: true })
     await client.close()
     expect(fake.requests).toHaveLength(0)
+  })
+
+  it("remembers side questions between requests", async () => {
+    const token = "a-long-enough-token-123"
+    const { base, fake } = await serve(token)
+    for (const id of ["cse_asked000001", "cse_other000001"])
+      fake.addSession(id, {}, { silent: true })
+    const client = await mcpClient(base, token)
+    const asked = await client.callTool({
+      name: "ask_session",
+      arguments: {
+        session_id: "cse_asked000001",
+        question: "Well?",
+        timeout_seconds: 5,
+      },
+    })
+    const { request_id } = asked.structuredContent as { request_id: string }
+    const other = await client.callTool({
+      name: "get_answer",
+      arguments: {
+        session_id: "cse_other000001",
+        request_id,
+        timeout_seconds: 0,
+      },
+    })
+    expect(other.isError).toBe(true)
+    expect(other.content).toMatchObject([
+      { text: expect.stringMatching(/another session/) },
+    ])
   })
 
   it("refuses an Origin that is not loopback (DNS rebinding)", async () => {
