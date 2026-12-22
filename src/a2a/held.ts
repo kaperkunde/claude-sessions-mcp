@@ -6,8 +6,9 @@ import type { Message, Task, TaskState } from "./wire.ts"
 
 /**
  * Tasks that are not (yet) a turn of a session: a start that waits for a
- * repository, a request that waits for the service to be signed in, and a
- * start whose session has not shown yet. They are kept in memory, so a
+ * repository, a request that waits for the service to be signed in, a
+ * start whose session has not shown yet, and a held message that went in
+ * with no turn to follow. They are kept in memory, so a
  * restart forgets them; the sessions they became stay.
  */
 
@@ -15,7 +16,7 @@ export type Held = {
   id: string
   /** A session's id, or a stand-in until there is one. */
   contextId: string
-  waits: "repo" | "sign_in" | "session"
+  waits: "repo" | "sign_in" | "session" | "sent"
   /** The session the request is for; none for a start. */
   session?: string
   /** What to start or send with, but for the text of a signed-out send. */
@@ -69,6 +70,7 @@ const STATES: Record<Held["waits"], TaskState> = {
   repo: "TASK_STATE_INPUT_REQUIRED",
   sign_in: "TASK_STATE_AUTH_REQUIRED",
   session: "TASK_STATE_SUBMITTED",
+  sent: "TASK_STATE_SUBMITTED",
 }
 
 export function heldTask(held: Held): Task {

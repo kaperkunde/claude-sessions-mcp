@@ -1,18 +1,19 @@
+import { request } from "node:http"
 import type { AddressInfo } from "node:net"
 
 import { afterEach, describe, expect, it } from "vitest"
 
 import { createA2aDoor, type A2aDoor } from "../src/a2a/door.ts"
 import { EXTENSION_URI } from "../src/a2a/extension.ts"
-import { splitTurns } from "../src/a2a/turns.ts"
+import { splitTurns, TurnReader } from "../src/a2a/turns.ts"
 import { ConfigError, loadConfig } from "../src/config.ts"
 import type { SessionBackend } from "../src/core/backend.ts"
-import { SignedOut } from "../src/core/errors.ts"
+import { markStarted, Refusal, SignedOut } from "../src/core/errors.ts"
 import type { Item } from "../src/core/types.ts"
 import { subscriptionBackend } from "../src/backends/subscription/backend.ts"
 import { createMcpHttpServer } from "../src/http.ts"
 import { fakeHarness } from "./contract/fake-backend.ts"
-import { capturingLogger, setup } from "./helpers.ts"
+import { capturingLogger, setup, type Setup } from "./helpers.ts"
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- answers read as JSON */
 
@@ -193,6 +194,7 @@ describe("the A2A door, a whole conversation", () => {
     const third = await send(door, message("Again.", { contextId: session }))
     expect(third.id).not.toBe(second.id)
     expect(third.status.state).toBe("TASK_STATE_WORKING")
+    expect((await ok(door, "GetTask", { id: third.id })).id).toBe(third.id)
 
     const listed = await ok(door, "ListTasks", {
       contextId: session,
@@ -536,12 +538,11 @@ describe("bad input", () => {
   })
 })
 
-describe("nothing withheld in MCP gets out", () => {
-  it("shows no thinking, tool input, tool result or secret", async () => {
+describe("a withheld prompt", () => {
+  it("is shown without its input, and cannot be allowed", async () => {
     const { h, door } = harness()
     const task = await start(door)
     const id = task.contextId
-    h.work(id, work("Looking."))
     const key = `sk-ant-api03-${"x".repeat(40)}`
     h.askPermission(id, "req_1", "Bash", { command: `export K=${key}` })
     const asked = await ok(door, "GetTask", { id: task.id })
@@ -554,8 +555,7 @@ describe("nothing withheld in MCP gets out", () => {
       await ok(door, "sessions/status", { sessionId: id }),
       await ok(door, "ListTasks", { contextId: id, includeArtifacts: true }),
     ])
-    for (const hidden of ["secret thought", "cat secret", "secret result", key])
-      expect(got).not.toContain(hidden)
+    expect(got).not.toContain(key)
     const allow = await rpc(door, "SendMessage", {
       message: message([{ data: { requestId: "req_1", decision: "allow" } }], {
         taskId: task.id,
@@ -631,48 +631,51 @@ describe("turns", () => {
   })
 })
 
-describe("over HTTP, with the subscription backend", () => {
-  const TOKEN = "a-long-enough-token-123"
+const TOKEN = "a-long-enough-token-123"
 
-  async function serve(options: { signedIn?: boolean } = {}) {
-    const s = setup(options)
-    const server = createMcpHttpServer(
-      { path: "/mcp", authToken: TOKEN, allowedHosts: [] },
-      s.deps,
-      s.logger,
-    )
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
-    closers.push(
-      () => new Promise<void>((resolve) => server.close(() => resolve())),
-    )
-    const { port } = server.address() as AddressInfo
-    const base = `http://127.0.0.1:${port}`
-    const post = (body: string, headers: Record<string, string> = {}) =>
-      fetch(`${base}/a2a`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "A2A-Version": "1.0",
-          Authorization: `Bearer ${TOKEN}`,
-          ...headers,
-        },
-        body,
-      })
-    const call = async (method: string, params: unknown = {}) =>
-      (await (
-        await post(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }))
-      ).json()) as { result?: any; error?: any }
-    const task = async (msg: unknown) => {
-      const { result, error } = await call("SendMessage", {
-        message: msg,
-        configuration: { returnImmediately: true },
-      })
-      expect(error, JSON.stringify(error)).toBeUndefined()
-      return result.task
-    }
-    return { ...s, base, post, call, task }
+async function serve(
+  options: { signedIn?: boolean } = {},
+  deps: (given: Setup["deps"]) => Setup["deps"] = (given) => given,
+) {
+  const s = setup(options)
+  const server = createMcpHttpServer(
+    { path: "/mcp", authToken: TOKEN, allowedHosts: [] },
+    deps(s.deps),
+    s.logger,
+  )
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+  closers.push(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  const { port } = server.address() as AddressInfo
+  const base = `http://127.0.0.1:${port}`
+  const post = (body: string, headers: Record<string, string> = {}) =>
+    fetch(`${base}/a2a`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "A2A-Version": "1.0",
+        Authorization: `Bearer ${TOKEN}`,
+        ...headers,
+      },
+      body,
+    })
+  const call = async (method: string, params: unknown = {}) =>
+    (await (
+      await post(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }))
+    ).json()) as { result?: any; error?: any }
+  const task = async (msg: unknown) => {
+    const { result, error } = await call("SendMessage", {
+      message: msg,
+      configuration: { returnImmediately: true },
+    })
+    expect(error, JSON.stringify(error)).toBeUndefined()
+    return result.task
   }
+  return { ...s, base, port, post, call, task }
+}
 
+describe("over HTTP, with the subscription backend", () => {
   it("takes the token and the checks of /mcp, but not for the card", async () => {
     const { base, post, fake } = await serve()
     const card = await fetch(`${base}/.well-known/agent-card.json`)
@@ -796,5 +799,529 @@ describe("A2A_URL", () => {
       { MCP_PATH: "/a2a" },
     ]
     for (const env of refused) expect(() => load(env)).toThrow(ConfigError)
+  })
+})
+
+/** A door whose polls happen only when the test says. */
+function stepped(backend: SessionBackend) {
+  const { logger } = capturingLogger()
+  let sleepers: (() => void)[] = []
+  const door = createA2aDoor({
+    backend,
+    answered: new Set(),
+    agent: { name: "test", description: "A test agent.", version: "1" },
+    logger,
+    sleep: () => new Promise<void>((resolve) => sleepers.push(resolve)),
+  })
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+  const tick = async () => {
+    const woken = sleepers
+    sleepers = []
+    for (const wake of woken) wake()
+    await settle()
+  }
+  return { door, settle, tick }
+}
+
+describe("cancel", () => {
+  it("is refused while the task is being started, and nothing turns canceled", async () => {
+    const h = fakeHarness()
+    let go = () => {}
+    const gate = new Promise<void>((resolve) => (go = resolve))
+    const { door } = open({
+      ...h.backend,
+      start: async (spec) => (await gate, h.backend.start(spec)),
+    })
+    const asked = await send(door, message("Go."))
+    const starting = send(door, message("a/b", { taskId: asked.id }))
+    await new Promise((resolve) => setImmediate(resolve))
+    const { error } = await rpc(door, "CancelTask", { id: asked.id })
+    expect(error.code).toBe(-32002)
+    go()
+    expect((await starting).status.state).toBe("TASK_STATE_WORKING")
+    const canceled = await ok(door, "CancelTask", { id: asked.id })
+    expect(canceled.status.state).toBe("TASK_STATE_CANCELED")
+  })
+})
+
+describe("signed out, with a taskId", () => {
+  async function running() {
+    const h = fakeHarness()
+    const out = { now: false }
+    const check = () => {
+      if (out.now) throw new SignedOut("Not signed in.")
+    }
+    const { door } = open({
+      ...h.backend,
+      send: async (id, text) => (check(), h.backend.send(id, text)),
+      status: async (id, query) => (check(), h.backend.status(id, query)),
+    })
+    const task = await start(door)
+    return { h, out, door, task }
+  }
+  const deny = [{ data: { requestId: "r1", decision: "deny" } }]
+
+  it("holds no answer: the same one works once signed in", async () => {
+    const { h, out, door, task } = await running()
+    h.askPermission(task.contextId, "r1", "Bash", { command: "ls" })
+    out.now = true
+    const refused = await send(door, message(deny, { taskId: task.id }))
+    expect(refused).toMatchObject({
+      id: task.id,
+      status: { state: "TASK_STATE_AUTH_REQUIRED" },
+    })
+    out.now = false
+    expect((await ok(door, "ListTasks", {})).totalSize).toBe(1)
+    const answered = await send(door, message(deny, { taskId: refused.id }))
+    expect(answered.status.state).toBe("TASK_STATE_WORKING")
+    expect(h.answers()).toHaveLength(1)
+  })
+
+  it("still refuses a finished task and another session's contextId", async () => {
+    const { h, out, door, task } = await running()
+    const other = h.addSession()
+    out.now = true
+    const sent = (more: Record<string, unknown>) =>
+      rpc(door, "SendMessage", {
+        message: message("late", { taskId: task.id, ...more }),
+      })
+    expect((await sent({ contextId: other })).error.code).toBe(-32602)
+    out.now = false
+    h.endTurn(task.contextId, "done")
+    await ok(door, "GetTask", { id: task.id })
+    out.now = true
+    expect((await sent({})).error.code).toBe(-32004)
+  })
+})
+
+describe("a stream joining another", () => {
+  it("starts from the task as it is, not as the other last saw it", async () => {
+    let session = ""
+    let after = 0
+    const { h, door } = harness(() => {
+      if (h.answers().length && ++after === 3) h.endTurn(session, "Done.")
+    })
+    const task = await start(door)
+    session = task.contextId
+    h.askPermission(session, "r1", "Bash", { command: "ls" })
+    const first = await raw(door, "SubscribeToTask", { id: task.id })
+    const got = await events(
+      await raw(door, "SendStreamingMessage", {
+        message: message([{ data: { requestId: "r1", decision: "deny" } }], {
+          taskId: task.id,
+        }),
+      }),
+    )
+    expect(got[0].task.status.state).toBe("TASK_STATE_WORKING")
+    expect(got.at(-1).statusUpdate.status.state).toBe("TASK_STATE_COMPLETED")
+    await first.body!.cancel()
+  })
+})
+
+describe("waiting on a turn", () => {
+  it("reads the session once a poll, however many wait", async () => {
+    const h = fakeHarness()
+    let reads = 0
+    const { door, settle, tick } = stepped({
+      ...h.backend,
+      status: async (id, query) => (reads++, h.backend.status(id, query)),
+    })
+    const session = h.addSession()
+    const waiting = [1, 2, 3, 4, 5].map((n) =>
+      ok(door, "SendMessage", {
+        message: message(`Go ${n}.`, { contextId: session }),
+      }),
+    )
+    await settle()
+    await tick()
+    reads = 0
+    await tick()
+    expect(reads).toBe(1)
+    h.endTurn(session, "Done.")
+    await tick()
+    for (const { task } of await Promise.all(waiting))
+      expect(task.status.state).toBe("TASK_STATE_COMPLETED")
+  })
+
+  it("keeps the newest of a session too long to keep whole", async () => {
+    // One ended turn, then one of 250 items, read a page at a time.
+    const items: Item[] = Array.from({ length: 260 }, (_, i) => ({
+      seq: i + 1,
+      kind: i === 9 ? "result" : "assistant",
+    }))
+    let reads = 0
+    const reader = new TurnReader(
+      {
+        status: async (_id, { events: limit, cursor }) => {
+          reads++
+          const older = items.filter((i) => i.seq! < Number(cursor ?? 1e9))
+          const recent = older.slice(-limit).reverse()
+          return {
+            session: {
+              id: "s",
+              title: "",
+              status: "active",
+              updated_at: null,
+              repo: null,
+            },
+            state: "working",
+            recent,
+            nextCursor:
+              older.length > limit ? String(recent.at(-1)!.seq) : null,
+            messages: [],
+            messagesNote: null,
+            lastEventAt: null,
+            waiting: { prompt: undefined, note: null },
+          }
+        },
+      },
+      { maxItems: 120 },
+    )
+    expect((await reader.read("s", 10)).open!.start).toBe(10)
+    reads = 0
+    expect((await reader.read("s", 10)).open!.start).toBe(10)
+    expect(reads).toBe(1)
+    // What was dropped is read again when asked for.
+    expect((await reader.read("s", 0)).ended.map((t) => t.start)).toEqual([0])
+  })
+})
+
+describe("listing with held tasks", () => {
+  async function pages(door: A2aDoor, params: Record<string, unknown>) {
+    const seen: string[] = []
+    let pageToken = ""
+    for (let n = 0; n < 10; n++) {
+      const page = await ok(door, "ListTasks", { ...params, pageToken })
+      expect(page.tasks.length).toBeLessThanOrEqual(page.pageSize)
+      seen.push(...page.tasks.map((t: any) => t.id))
+      pageToken = page.nextPageToken
+      if (!pageToken) return seen
+    }
+    throw new Error("the pages do not end")
+  }
+
+  it("pages through them and the sessions", async () => {
+    const { door } = harness()
+    const made = [
+      (await send(door, message("one"))).id,
+      (await send(door, message("two"))).id,
+      (await start(door)).id,
+    ]
+    for (const pageSize of [1, 2, 3])
+      expect((await pages(door, { pageSize })).sort()).toEqual([...made].sort())
+  })
+
+  it("pages through a context's too", async () => {
+    const h = fakeHarness()
+    const out = { now: false }
+    const { door } = open({
+      ...h.backend,
+      status: async (id, query) => {
+        if (out.now) throw new SignedOut("Not signed in.")
+        return h.backend.status(id, query)
+      },
+    })
+    const task = await start(door)
+    out.now = true
+    const contextId = task.contextId
+    const held = [
+      (await send(door, message("one", { contextId }))).id,
+      (await send(door, message("two", { contextId }))).id,
+    ]
+    out.now = false
+    for (const pageSize of [1, 2, 3])
+      expect(await pages(door, { contextId, pageSize })).toEqual([
+        ...held,
+        task.id,
+      ])
+  })
+})
+
+describe("an interrupted turn's late result", () => {
+  it("is not the next message's", () => {
+    const items = new Map<number, Item>(
+      (
+        [
+          [1, "user"],
+          [2, "assistant"],
+          [4, "assistant"],
+          [5, "user"],
+          [6, "result", "error_during_execution"],
+          [7, "assistant"],
+          [8, "result", "success"],
+        ] as [number, Item["kind"], string?][]
+      ).map(([seq, kind, outcome]) => [
+        seq,
+        { seq, kind, ...(outcome ? { outcome } : {}) },
+      ]),
+    )
+    const { ended } = splitTurns(
+      {
+        items,
+        ends: new Set(),
+        interrupts: new Map([[3, "i"]]),
+        acknowledged: new Set(["i"]),
+        failed: new Set(),
+      },
+      true,
+    )
+    expect(
+      ended.map((t) => [t.start, t.items.map((i) => i.seq), t.end!.failed]),
+    ).toEqual([
+      [0, [1, 2, 4], true],
+      [3, [5, 7], false],
+    ])
+    expect(ended.map((t) => t.end!.interrupted)).toEqual([true, false])
+  })
+})
+
+describe("a message sent again", () => {
+  it("is sent into a session once", async () => {
+    const { h, door } = harness()
+    const session = h.addSession()
+    const msg = message("Once.", { contextId: session })
+    const first = await send(door, msg)
+    expect((await send(door, msg)).id).toBe(first.id)
+    const { recent } = await h.backend.status(session, {
+      events: 10,
+      messages: 0,
+    })
+    expect(recent).toHaveLength(1)
+  })
+
+  it("starts no second session when the first start failed after it", async () => {
+    const h = fakeHarness()
+    const { door } = open({
+      ...h.backend,
+      start: async (spec) => {
+        const made = await h.backend.start(spec)
+        throw markStarted(new Refusal("Not attached."), made.sessionId)
+      },
+    })
+    const msg = message("Once.", {}, { repo: "a/b" })
+    for (const _ of [1, 2])
+      expect(
+        (await rpc(door, "SendMessage", { message: msg })).error.message,
+      ).toBe("Not attached.")
+    expect((await h.backend.list(10)).sessions).toHaveLength(1)
+  })
+
+  it("starts again when nothing was started", async () => {
+    const h = fakeHarness()
+    let tries = 0
+    const { door } = open({
+      ...h.backend,
+      start: async (spec) => {
+        if (++tries === 1) throw new Refusal("Not now.")
+        return h.backend.start(spec)
+      },
+    })
+    const msg = message("Once.", {}, { repo: "a/b" })
+    expect(
+      (await rpc(door, "SendMessage", { message: msg })).error,
+    ).toBeDefined()
+    expect((await send(door, msg)).status.state).toBe("TASK_STATE_WORKING")
+  })
+
+  it("starts no second session, with the subscription backend", async () => {
+    for (const fail of [
+      (s: Pick<Setup, "fake">) => (s.fake.dropSources = true),
+      (s: Pick<Setup, "fake">) =>
+        (s.fake.createFailure = { status: 500, message: "no" }),
+    ])
+      for (const connectors of [false, true]) {
+        const s = await serve()
+        fail(s)
+        if (connectors && s.fake.createFailure) s.fake.runFailure = 500
+        if (connectors) s.fake.createFailure = undefined
+        const msg = message("Go.", {}, { repo: "a/b", connectors })
+        const params = {
+          message: msg,
+          configuration: { returnImmediately: true },
+        }
+        await s.call("SendMessage", params)
+        await s.call("SendMessage", params)
+        const starts = s.fake.requests.filter(
+          (r) =>
+            r.method === "POST" &&
+            /^\/v1\/code\/(sessions|triggers\/[^/]+\/run)$/.test(r.path),
+        )
+        expect(starts).toHaveLength(1)
+      }
+  })
+
+  it("resumes a start that was waiting for the sign-in", async () => {
+    const h = fakeHarness()
+    const out = { now: true }
+    const { door } = open({
+      ...h.backend,
+      start: async (spec) => {
+        if (out.now) throw new SignedOut("Not signed in.")
+        return h.backend.start(spec)
+      },
+    })
+    const msg = message("Go.", {}, { repo: "a/b" })
+    const held = await send(door, msg)
+    out.now = false
+    expect(await send(door, msg)).toMatchObject({
+      id: held.id,
+      status: { state: "TASK_STATE_WORKING" },
+    })
+  })
+})
+
+describe("a held message that went in without a task to follow", () => {
+  it("is not held for the sign-in any more", async () => {
+    const h = fakeHarness()
+    let mode: "out" | "in" | "unreadable" = "out"
+    let sent = 0
+    const { door } = open({
+      ...h.backend,
+      status: async (id, query) => {
+        if (mode === "out") throw new SignedOut("Not signed in.")
+        if (mode === "unreadable" && sent) throw new Error("no")
+        return h.backend.status(id, query)
+      },
+      send: async (id, text) => (sent++, h.backend.send(id, text)),
+    })
+    const session = h.addSession()
+    const held = await send(door, message("Go.", { contextId: session }))
+    mode = "unreadable"
+    const next = () => ({ message: message("On.", { taskId: held.id }) })
+    expect((await ok(door, "SendMessage", next())).message).toBeDefined()
+    expect((await ok(door, "GetTask", { id: held.id })).status.state).toBe(
+      "TASK_STATE_SUBMITTED",
+    )
+    expect((await rpc(door, "SendMessage", next())).error.code).toBe(-32004)
+    expect(sent).toBe(1)
+  })
+})
+
+describe("over HTTP", () => {
+  const go = () =>
+    message("Go.", {}, { repo: "kaperkunde/pcp", connectors: false })
+
+  it("stops polling for a client that left before its stream began", async () => {
+    let calls = 0
+    let delay = 0
+    const s = await serve({}, (deps) => ({
+      ...deps,
+      api: new Proxy(deps.api, {
+        get(target, key) {
+          const value = Reflect.get(target, key) as unknown
+          if (typeof value !== "function") return value
+          return async (...args: unknown[]) => {
+            calls++
+            if (delay) await new Promise((r) => setTimeout(r, delay))
+            return value.apply(target, args) as unknown
+          }
+        },
+      }),
+      sleep: () => new Promise<void>((r) => setTimeout(r, 10)),
+    }))
+    const task = await s.task(go())
+    delay = 100
+    const leaving = request({
+      host: "127.0.0.1",
+      port: s.port,
+      method: "POST",
+      path: "/a2a",
+      headers: {
+        "Content-Type": "application/json",
+        "A2A-Version": "1.0",
+        Authorization: "Bearer a-long-enough-token-123",
+      },
+    })
+    leaving.on("error", () => {})
+    leaving.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "SubscribeToTask",
+        params: { id: task.id },
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 40))
+    leaving.destroy()
+    delay = 0
+    await new Promise((r) => setTimeout(r, 400))
+    calls = 0
+    await new Promise((r) => setTimeout(r, 200))
+    expect(calls).toBe(0)
+  })
+
+  it("refuses a Host it does not answer to, the card's too", async () => {
+    const s = await serve()
+    const status = (path: string, method: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = request(
+          {
+            host: "127.0.0.1",
+            port: s.port,
+            path,
+            method,
+            headers: {
+              Host: "evil.example",
+              Authorization: "Bearer a-long-enough-token-123",
+              "Content-Type": "application/json",
+            },
+          },
+          (res) => {
+            res.resume()
+            resolve(res.statusCode!)
+          },
+        )
+        req.on("error", reject)
+        req.end()
+      })
+    expect(await status("/a2a", "POST")).toBe(403)
+    expect(await status("/.well-known/agent-card.json", "GET")).toBe(403)
+  })
+
+  it("shows no thinking, tool input or tool result of a session", async () => {
+    const s = await serve()
+    const task = await s.task(go())
+    const id = task.contextId
+    s.fake.addEvent(id, {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "thinking", thinking: "hidden-thought" },
+          { type: "text", text: "Looking." },
+          {
+            type: "tool_use",
+            id: "t1",
+            name: "Bash",
+            input: { command: "hidden-input" },
+          },
+        ],
+      },
+    })
+    s.fake.addEvent(id, {
+      type: "user",
+      message: {
+        content: [
+          { type: "tool_result", tool_use_id: "t1", content: "hidden-result" },
+        ],
+      },
+      tool_use_result: { stdout: "hidden-stdout" },
+    })
+    s.fake.addEvent(id, {
+      type: "assistant",
+      parent_tool_use_id: "t2",
+      message: { content: [{ type: "text", text: "hidden-subagent" }] },
+    })
+    const answers = [
+      await s.call("GetTask", { id: task.id }),
+      await s.call("ListTasks", { contextId: id, includeArtifacts: true }),
+      await s.call("sessions/status", { sessionId: id }),
+      await s.call("sessions/get", { sessionId: id }),
+    ]
+    const got = JSON.stringify(answers)
+    expect(got).toContain("Looking.")
+    // A subagent's words show in sessions/status, marked, as in MCP.
+    expect(JSON.stringify(answers.slice(0, 2))).not.toContain("hidden-subagent")
+    for (const hidden of ["thought", "input", "result", "stdout"])
+      expect(got).not.toContain(`hidden-${hidden}`)
   })
 })

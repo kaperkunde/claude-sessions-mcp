@@ -47,8 +47,10 @@ export type Reading = {
 export const MAX_PAGES = 30
 /** The sessions whose events are kept between readings. */
 const MAX_SESSIONS = 30
-/** Items kept of one session; past it, it is read again from the newest. */
+/** Items kept of one session; past it, only the newest are. */
 const MAX_ITEMS = 5000
+/** How the sessions API names the result of a turn cut short. */
+const CUT_SHORT = "error_during_execution"
 
 type Known = {
   items: Map<number, Item>
@@ -58,6 +60,8 @@ type Known = {
   failed: Set<number>
   /** To read what is older than all of it; null at the session's start. */
   older: string | null
+  /** Set once older items were dropped: where the oldest turn kept starts. */
+  base?: number
 }
 
 const fresh = (): Known => ({
@@ -104,7 +108,7 @@ export function splitTurns(
   entries.sort((a, b) => a.seq - b.seq)
 
   const ended: Turn[] = []
-  let start: number | undefined = complete ? 0 : undefined
+  let start: number | undefined = known.base ?? (complete ? 0 : undefined)
   let items: Item[] = []
   /** A turn an interrupt just ended, whose own result may still follow. */
   let interrupted: Turn | undefined
@@ -145,6 +149,25 @@ export function splitTurns(
         interrupted = undefined
         continue
       }
+      // The same, come after the next message: that message's turn has
+      // written nothing yet, so the cut-short result is not its own.
+      const next = items.findIndex((i) => i.kind === "user")
+      if (
+        interrupted &&
+        item.outcome === CUT_SHORT &&
+        !items.slice(next).some((i) => i.kind === "assistant")
+      ) {
+        interrupted.items.push(...items.slice(0, next))
+        items = items.slice(next)
+        interrupted.end = {
+          at: item.at,
+          result: item,
+          interrupted: true,
+          failed,
+        }
+        interrupted = undefined
+        continue
+      }
       interrupted = undefined
       close(seq, { at: item.at, result: item, interrupted: false, failed })
     } else items.push(item)
@@ -160,8 +183,41 @@ export class TurnReader {
   private readonly cuts = new Map<string, Set<number>>()
   private readonly backend: Pick<SessionBackend, "status">
 
-  constructor(backend: Pick<SessionBackend, "status">) {
+  private readonly maxItems: number
+
+  constructor(
+    backend: Pick<SessionBackend, "status">,
+    limits: { maxItems?: number } = {},
+  ) {
     this.backend = backend
+    this.maxItems = limits.maxItems ?? MAX_ITEMS
+  }
+
+  /**
+   * Drops the oldest items, keeping where the oldest turn left starts; false
+   * when that start is not known, so that what is left cannot be used.
+   */
+  private trim(known: Known, cuts: ReadonlySet<number> | undefined): boolean {
+    if (known.items.size <= this.maxItems) return true
+    const seqs = [...known.items.keys()].sort((a, b) => a - b)
+    const cut = seqs[seqs.length - this.maxItems - 1]!
+    const { ended, open } = splitTurns(known, known.older === null, cuts)
+    const base = [...ended, ...(open ? [open] : [])]
+      .map((turn) => turn.start)
+      .filter((start) => start <= cut)
+      .at(-1)
+    if (base === undefined) return false
+    for (const seq of seqs) if (seq <= cut) known.items.delete(seq)
+    for (const seq of known.ends) if (seq <= cut) known.ends.delete(seq)
+    for (const seq of known.failed) if (seq <= cut) known.failed.delete(seq)
+    for (const [seq, requestId] of known.interrupts)
+      if (seq <= cut) {
+        known.interrupts.delete(seq)
+        known.acknowledged.delete(requestId)
+      }
+    known.base = Math.floor(base)
+    known.older = null
+    return true
   }
 
   /**
@@ -190,6 +246,9 @@ export class TurnReader {
    */
   async read(id: string, since?: number): Promise<Reading> {
     let known = this.sessions.get(id)
+    // Older than what was kept: read it all again.
+    if (since !== undefined && known?.base !== undefined && since < known.base)
+      known = undefined
     const before = known ? Math.max(0, ...known.items.keys()) : 0
     const status = await this.page(id)
     let pages = 1
@@ -206,7 +265,10 @@ export class TurnReader {
       }
       if (cursor !== null && !(oldest !== undefined && oldest <= before))
         known = undefined
-      else if (cursor === null) known.older = null
+      else if (cursor === null) {
+        known.older = null
+        delete known.base
+      }
     }
     if (!known) {
       known = fresh()
@@ -231,17 +293,15 @@ export class TurnReader {
       add(known, page)
     }
 
+    const complete = known.older === null && known.base === undefined
+    const turns = splitTurns(known, complete, cuts)
+    const newest = Math.max(0, ...known.items.keys())
+
     this.sessions.delete(id)
-    if (known.items.size <= MAX_ITEMS) this.sessions.set(id, known)
+    if (this.trim(known, cuts)) this.sessions.set(id, known)
     if (this.sessions.size > MAX_SESSIONS)
       this.sessions.delete(this.sessions.keys().next().value!)
 
-    const complete = known.older === null
-    return {
-      status,
-      ...splitTurns(known, complete, cuts),
-      complete,
-      newest: Math.max(0, ...known.items.keys()),
-    }
+    return { status, ...turns, complete, newest }
   }
 }

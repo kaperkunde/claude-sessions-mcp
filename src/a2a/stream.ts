@@ -39,9 +39,21 @@ export function changes(before: Task, after: Task): StreamEvent[] {
   return events
 }
 
-type Follower = (event: StreamEvent | Error | null) => void
+type Send = (event: StreamEvent | Error | null) => void
 
-type Feed = { latest: Task; followers: Set<Follower> }
+type Follower = {
+  send: Send
+  /** Called after every reading, changed or not. */
+  look: ((task: Task) => void) | undefined
+}
+
+type Feed = {
+  latest: Task
+  followers: Set<Follower>
+  /** Waiting for a reading of their own before they follow. */
+  joining: Set<Follower>
+  wake: () => void
+}
 
 /** The client has something to do, so what it asked is over. */
 const INTERRUPTED: ReadonlySet<TaskState> = new Set<TaskState>([
@@ -70,51 +82,82 @@ export class Feeds {
   }
 
   /**
-   * Follows a task: `follower` gets it as it is, then what changes, and
-   * null when nothing more will. Returns how to stop following.
+   * Follows a task: `send` gets it as it is, then what changes, and null
+   * when nothing more will. One who joins a task already followed gets it
+   * as the next reading has it, read at once. Returns how to stop.
    */
-  follow(task: Task, follower: Follower): () => void {
+  follow(task: Task, send: Send, look?: (task: Task) => void): () => void {
+    const follower = { send, look }
     let feed = this.feeds.get(task.id)
-    const started = feed === undefined
-    feed ??= { latest: task, followers: new Set() }
-    follower({ task: feed.latest })
-    if (TERMINAL.has(feed.latest.status.state)) {
-      follower(null)
-      return () => {}
-    }
-    feed.followers.add(follower)
-    if (started) {
+    if (feed) {
+      feed.joining.add(follower)
+      feed.wake()
+    } else {
+      if (TERMINAL.has(task.status.state)) {
+        send({ task })
+        send(null)
+        return () => {}
+      }
+      feed = {
+        latest: task,
+        followers: new Set([follower]),
+        joining: new Set(),
+        wake: () => {},
+      }
       this.feeds.set(task.id, feed)
+      send({ task })
       void this.run(task.id, feed)
     }
+    const { followers, joining } = feed
     return () => {
-      feed.followers.delete(follower)
+      followers.delete(follower)
+      joining.delete(follower)
     }
   }
 
   private async run(id: string, feed: Feed) {
-    const tell = (event: StreamEvent | Error | null) => {
-      for (const follower of feed.followers) follower(event)
-    }
+    const everyone = () => [...feed.followers, ...feed.joining]
     let failures = 0
-    while (feed.followers.size > 0) {
-      await this.options.sleep(this.options.pollMs)
-      if (feed.followers.size === 0) break
+    let failed: Error | undefined
+    while (feed.followers.size + feed.joining.size > 0) {
+      if (feed.joining.size === 0 || failures > 0)
+        await Promise.race([
+          this.options.sleep(this.options.pollMs),
+          new Promise<void>((resolve) => (feed.wake = resolve)),
+        ])
+      if (feed.followers.size + feed.joining.size === 0) break
+      // Those who join while this reads wait for the one after.
+      const joining = [...feed.joining]
       let next: Task
       try {
         next = await this.options.read(id)
         failures = 0
       } catch (error) {
-        if (++failures < MAX_FAILURES) continue
-        tell(error instanceof Error ? error : new Error("failed"))
+        if (++failures < MAX_FAILURES) {
+          for (const f of feed.followers) f.look?.(feed.latest)
+          continue
+        }
+        failed = error instanceof Error ? error : new Error("failed")
         break
       }
-      for (const event of changes(feed.latest, next)) tell(event)
+      const events = changes(feed.latest, next)
       feed.latest = next
+      for (const f of feed.followers) for (const event of events) f.send(event)
+      for (const f of joining)
+        if (feed.joining.delete(f)) {
+          feed.followers.add(f)
+          f.send({ task: next })
+        }
+      for (const f of feed.followers) f.look?.(next)
       if (TERMINAL.has(next.status.state)) break
     }
-    tell(null)
-    feed.followers.clear()
     if (this.feeds.get(id) === feed) this.feeds.delete(id)
+    for (const f of everyone()) {
+      if (failed) f.send(failed)
+      else if (feed.joining.has(f)) f.send({ task: feed.latest })
+      f.send(null)
+    }
+    feed.followers.clear()
+    feed.joining.clear()
   }
 }

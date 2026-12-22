@@ -278,12 +278,23 @@ a send returns none:
   writes of it: it may read as failed.
 - A follow-up the session writes by itself after a result joins the next
   turn.
+- The result of an interrupted turn may arrive after the next message. It is
+  given to the interrupted turn while that next turn has written nothing;
+  were it in fact the next turn's own failure, that turn stays `submitted`
+  until the session writes more.
 
 What is kept in memory, and so forgotten by a restart (the sessions and
 their turns are not): tasks that never became a turn (waiting for a
 repository or a sign-in, `pending-…` ids), the stand-in context of a session
 started that way (its tasks then show the session's id), which messages
-already started a session, and prompts answered.
+were already taken, and prompts answered.
+
+The same message (same `messageId`, task, context and content) sent again is
+not sent twice: it answers with the task as it is. After a failure it is
+tried again, except where a session may have been started by it. A send
+into a session that failed with no answer from the sessions API may still
+have arrived, and sending it again then repeats it. A task being started
+cannot be cancelled until it has started.
 
 Limits: it reads the session every 3 seconds, so a stream carries whole
 messages, not tokens; a stream closes after 30 minutes and a blocking send
@@ -291,7 +302,8 @@ returns after an hour, with the task as it is (send with
 `returnImmediately` for long work). A turn's task is looked for in the
 newest 3000 events. `ListTasks` with a `contextId` lists that session's
 turns; without one, the latest turn of each session that is not archived,
-10 sessions a page, and `totalSize` counts sessions.
+10 sessions a page, and `totalSize` counts sessions and held tasks. Held
+tasks come first.
 
 ## Signing in
 

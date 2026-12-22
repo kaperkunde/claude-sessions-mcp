@@ -44,6 +44,10 @@ export interface SessionBackend {
   ): Promise<void>
   /** Stops the current turn; whether the session acknowledged it. */
   interrupt(id: string): Promise<boolean>
+  /**
+   * What it throws once a session may exist is marked (errors.ts
+   * markStarted); anything unmarked says that nothing was started.
+   */
   start(spec: StartSpec): Promise<Started>
   /** The prompt the session waits on now, if one can be read. */
   pendingPrompt(id: string): Promise<PendingPrompt | undefined>

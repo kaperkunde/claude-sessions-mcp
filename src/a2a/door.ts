@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 import {
   AnswerRefusal,
   answerPermission,
@@ -5,7 +7,12 @@ import {
   type AnswerProblem,
 } from "../core/answer.ts"
 import type { SessionBackend } from "../core/backend.ts"
-import { Refusal, SignedOut } from "../core/errors.ts"
+import {
+  BackendFailure,
+  Refusal,
+  SignedOut,
+  startedBy,
+} from "../core/errors.ts"
 import { listSessions } from "../core/list.ts"
 import { clean, MAX_ITEM_CHARS } from "../core/rules.ts"
 import { GITHUB_REPO, startSpec } from "../core/start.ts"
@@ -98,7 +105,7 @@ export const MAX_STREAM_MS = 30 * 60 * 1000
 /** Sessions one page of tasks reads when no context is named. */
 export const LIST_SESSIONS_READ = 10
 const MAX_TEXT_CHARS = 20000
-/** Finished tasks and starts remembered, in memory. */
+/** Finished tasks and messages sent remembered, in memory. */
 const MAX_REMEMBERED = 500
 
 /** Why an answer was refused, in this door's words. */
@@ -129,6 +136,11 @@ const ASK_REPO =
 
 const SIGNED_OUT_NEXT = "Then send the request again as a message to this task."
 
+const NOTHING_SENT = "Nothing was sent: send the message again once signed in."
+
+const ENDED =
+  "The task has ended and takes no more messages: send one with its contextId instead."
+
 type Sent = { task: Task } | { message: Message }
 
 export function createA2aDoor(options: DoorOptions) {
@@ -151,21 +163,66 @@ export function createA2aDoor(options: DoorOptions) {
 
   /** A finished task never changes, so it can be said while signed out. */
   const finished = new Map<string, Task>()
-  /** The starts by their message's id, so a retry starts no second one. */
-  const starts = new Map<string, Promise<Task>>()
+  /** What each message did, so that sending it again does it once. */
+  const sends = new Map<string, Promise<Sent>>()
 
   function remember<T>(map: Map<string, T>, key: string, value: T) {
     map.set(key, value)
     if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value!)
   }
 
-  function once(messageId: string, begin: () => Promise<Task>): Promise<Task> {
-    const known = starts.get(messageId)
-    if (known) return known.then((task) => getTask(task.id))
+  /** A signed-out task that nothing is kept of. */
+  const unheld = (sent: Sent) =>
+    "task" in sent &&
+    sent.task.status.state === "TASK_STATE_AUTH_REQUIRED" &&
+    !held.get(sent.task.id)
+
+  /**
+   * Does what a message asks once, however often it arrives: sent again it
+   * answers with the task as it is now. A failure is forgotten, unless a
+   * session may have been started by it.
+   */
+  function once(
+    key: string,
+    given: Given,
+    begin: () => Promise<Sent>,
+  ): Promise<Sent> {
+    const known = sends.get(key)
+    if (known) return known.then((sent) => again(sent, given))
     const made = begin()
-    remember(starts, messageId, made)
-    made.catch(() => starts.delete(messageId))
+    remember(sends, key, made)
+    made.then(
+      (sent) => {
+        if (unheld(sent)) sends.delete(key)
+      },
+      (error: unknown) => {
+        if (!startedBy(error)) sends.delete(key)
+      },
+    )
     return made
+  }
+
+  async function again(sent: Sent, given: Given): Promise<Sent> {
+    if (!("task" in sent)) return sent
+    const waiting = held.get(sent.task.id)
+    // It waited for the sign-in, so the same message goes on with it. What
+    // it sends is what was held, not this message's words again.
+    if (
+      waiting?.waits === "sign_in" &&
+      !waiting.became &&
+      !waiting.canceled &&
+      !waiting.busy
+    )
+      return toHeld(waiting, { ...given, text: "", data: undefined })
+    try {
+      const task = await getTask(sent.task.id)
+      const metadata = { ...sent.task.metadata, ...task.metadata }
+      return {
+        task: Object.keys(metadata).length ? { ...task, metadata } : task,
+      }
+    } catch {
+      return sent
+    }
   }
 
   /** The session named by a context. */
@@ -197,7 +254,10 @@ export function createA2aDoor(options: DoorOptions) {
         throw a2aError("TASK_NOT_FOUND")
       throw error
     }
-    let turn = turnsOf(reading).find((t) => t.start === parsed.start)
+    let turn = turnsOf(reading).find(
+      // A cut of the door's own sits just above a number (turns.ts).
+      (t) => Math.floor(t.start) === parsed.start,
+    )
     // A new session whose first turn has nothing to show yet.
     if (!turn && parsed.start === 0 && reading.complete)
       if (reading.ended.length === 0) turn = reading.open
@@ -222,6 +282,34 @@ export function createA2aDoor(options: DoorOptions) {
     }
   }
 
+  /**
+   * A message or a read that names a turn while the service is signed out.
+   * Nothing of it is kept: whether it may still be taken is checked when it
+   * is sent again.
+   */
+  function signedOut(
+    id: string,
+    contextId: string | undefined,
+    error: SignedOut,
+  ): Task {
+    const parsed = parseTaskId(id)!
+    const session = sessionOf(parsed.session)
+    if (contextId !== undefined && sessionOf(contextId) !== session)
+      throw invalidParams("contextId is not that of the task.")
+    if (finished.has(id)) throw a2aError("UNSUPPORTED_OPERATION", ENDED)
+    const unknown = status("TASK_STATE_UNSPECIFIED")
+    const task = signInTask(
+      {
+        id,
+        contextId: built.contexts.get(session) ?? session,
+        status: unknown,
+      },
+      error,
+    )
+    task.status.message!.parts.push({ text: NOTHING_SENT })
+    return task
+  }
+
   async function getTask(id: string): Promise<Task> {
     const waiting = held.get(id)
     if (waiting)
@@ -233,7 +321,8 @@ export function createA2aDoor(options: DoorOptions) {
     } catch (error) {
       const parsed = parseTaskId(id)
       if (!(error instanceof SignedOut) || !parsed) throw error
-      const contextId = sessionOf(parsed.session)
+      const session = sessionOf(parsed.session)
+      const contextId = built.contexts.get(session) ?? session
       const known = finished.get(id)
       if (known) return known
       const unknown = status("TASK_STATE_UNSPECIFIED")
@@ -256,6 +345,37 @@ export function createA2aDoor(options: DoorOptions) {
     try {
       started = await backend.start(spec)
     } catch (error) {
+      const made = startedBy(error)
+      if (made?.sessionId) {
+        // The session is there: the task is its first turn from now on.
+        const session = made.sessionId
+        const id = taskId(session, 0)
+        if (waiting) {
+          waiting.became = id
+          if (waiting.contextId !== session)
+            remember(built.contexts, session, waiting.contextId)
+        }
+        if (!(error instanceof SignedOut)) throw error
+        return getTask(waiting?.id ?? id)
+      }
+      if (made) {
+        const task =
+          waiting ??
+          held.add({ waits: "session", params, text, note: [], at: isoNow() })
+        const said =
+          error instanceof Refusal || error instanceof BackendFailure
+            ? error.message
+            : "The start failed."
+        Object.assign(task, {
+          waits: "session",
+          note: [
+            {
+              text: `A session may have been started: look in sessions/list before starting again. ${said}`,
+            },
+          ],
+        })
+        return heldTask(task)
+      }
       if (!(error instanceof SignedOut)) throw error
       const task =
         waiting ??
@@ -430,12 +550,14 @@ export function createA2aDoor(options: DoorOptions) {
 
   /** A message to a task that waits to become a turn. */
   async function toHeld(task: Held, given: Given): Promise<Sent> {
-    if (task.canceled || task.waits === "session")
+    if (task.canceled || task.waits === "session" || task.waits === "sent")
       throw a2aError(
         "UNSUPPORTED_OPERATION",
         task.canceled
           ? "The task is canceled and takes no more messages."
-          : "The session has not shown yet: find it with sessions/list and use its contextId.",
+          : task.waits === "sent"
+            ? "The message went in: there is no task to follow for it. Send the next one with the contextId."
+            : "The session has not shown yet: find it with sessions/list and use its contextId.",
       )
     if (task.busy)
       throw a2aError("UNSUPPORTED_OPERATION", "The task is being started now.")
@@ -467,7 +589,11 @@ export function createA2aDoor(options: DoorOptions) {
       }
       try {
         const sent = await deliver(task.session, text, params, given.messageId)
-        if (!("task" in sent)) return sent
+        if (!("task" in sent)) {
+          // It went in, so it is not waiting any more.
+          Object.assign(task, { waits: "sent", note: sent.message.parts })
+          return sent
+        }
         task.became = sent.task.id
         return { task: presentAs(sent.task, task) }
       } catch (error) {
@@ -502,35 +628,32 @@ export function createA2aDoor(options: DoorOptions) {
     } catch (error) {
       const parsed = parseTaskId(id)
       if (!(error instanceof SignedOut) || !parsed) throw error
-      return deliverOrHold(
-        sessionOf(parsed.session),
-        given.text,
-        given.params,
-        given.messageId,
-      )
+      return { task: signedOut(id, context, error) }
     }
     const { task, session } = found
     if (context !== undefined && sessionOf(context) !== session)
       throw invalidParams("contextId is not that of the task.")
     if (TERMINAL.has(task.status.state))
-      throw a2aError(
-        "UNSUPPORTED_OPERATION",
-        "The task has ended and takes no more messages: send one with its contextId instead.",
-      )
-    if (task.status.state === "TASK_STATE_INPUT_REQUIRED") {
-      if (given.data === undefined) throw invalidParams(EXPECTS_DATA)
-      await answer(session, given.data)
-      return { task: (await turnTask(id)).task }
-    }
-    if (given.data !== undefined)
+      throw a2aError("UNSUPPORTED_OPERATION", ENDED)
+    const asked = task.status.state === "TASK_STATE_INPUT_REQUIRED"
+    if (asked && given.data === undefined) throw invalidParams(EXPECTS_DATA)
+    if (!asked && given.data !== undefined)
       throw invalidParams(
         "The task waits on no prompt: there is nothing to answer.",
       )
-    if (given.params.interruptFirst)
+    if (!asked && given.params.interruptFirst)
       throw invalidParams(
         "interruptFirst would cancel this very task: use CancelTask, then send with the contextId.",
       )
-    return deliverOrHold(session, given.text, given.params, given.messageId)
+    try {
+      if (!asked)
+        return await deliver(session, given.text, given.params, given.messageId)
+      await answer(session, given.data)
+    } catch (error) {
+      if (!(error instanceof SignedOut)) throw error
+      return { task: signedOut(id, context, error) }
+    }
+    return { task: await getTask(id) }
   }
 
   /** What a message holds, checked. */
@@ -572,8 +695,23 @@ export function createA2aDoor(options: DoorOptions) {
     if (params.configuration?.taskPushNotificationConfig !== undefined)
       throw a2aError("PUSH_NOTIFICATION_NOT_SUPPORTED")
     const given = read(params)
-    if (params.message.taskId !== undefined)
-      return toTask(params.message.taskId, given)
+    const { message } = params
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify([
+          message.messageId,
+          message.taskId,
+          message.contextId,
+          message.parts,
+          given.params,
+        ]),
+      )
+      .digest("base64")
+    return once(key, given, () => route(message.taskId, given))
+  }
+
+  async function route(named: string | undefined, given: Given): Promise<Sent> {
+    if (named !== undefined) return toTask(named, given)
     if (given.data !== undefined)
       throw invalidParams("An answer names the task it answers: give taskId.")
     const { contextId } = given
@@ -603,40 +741,56 @@ export function createA2aDoor(options: DoorOptions) {
         ),
       }
     return {
-      task: await once(given.messageId, () =>
-        start(given.text, { ...given.params, repo }, undefined),
-      ),
+      task: await start(given.text, { ...given.params, repo }, undefined),
     }
   }
 
-  /** Waits until a task ends or needs its client, as a blocking send does. */
-  async function settled(task: Task, signal?: AbortSignal): Promise<Task> {
+  /**
+   * Waits until a task ends or needs its client, as a blocking send does,
+   * on the same readings as whoever else follows it.
+   */
+  function settled(task: Task, signal?: AbortSignal): Promise<Task> {
+    const under = (t: Task) =>
+      t.status.state === "TASK_STATE_WORKING" ||
+      t.status.state === "TASK_STATE_SUBMITTED"
+    const waits = held.get(task.id)?.waits
+    if (
+      !under(task) ||
+      waits === "session" ||
+      waits === "sent" ||
+      signal?.aborted
+    )
+      return Promise.resolve(task)
     const deadline = now() + MAX_WAIT_MS
-    let latest = task
-    while (
-      (latest.status.state === "TASK_STATE_WORKING" ||
-        latest.status.state === "TASK_STATE_SUBMITTED") &&
-      !(held.get(latest.id)?.waits === "session") &&
-      now() < deadline &&
-      !signal?.aborted
-    ) {
-      await sleep(POLL_MS)
-      try {
-        const next = await getTask(latest.id)
-        latest = {
-          ...next,
-          ...(task.metadata
-            ? { metadata: { ...task.metadata, ...next.metadata } }
-            : {}),
-        }
-      } catch (error) {
-        logger.warn("a2a_wait_read_failed", {
-          error: error instanceof Error ? error.name : "error",
-        })
-        break
+    return new Promise((resolve) => {
+      let latest = task
+      let over = false
+      let stop = () => {}
+      const finish = () => {
+        if (over) return
+        over = true
+        stop()
+        signal?.removeEventListener("abort", finish)
+        const metadata = { ...task.metadata, ...latest.metadata }
+        resolve(task.metadata ? { ...latest, metadata } : latest)
       }
-    }
-    return latest
+      const look = (next: Task) => {
+        latest = next
+        if (!under(next) || now() >= deadline) finish()
+      }
+      signal?.addEventListener("abort", finish)
+      stop = feeds.follow(
+        task,
+        (event) => {
+          if (event instanceof Error)
+            logger.warn("a2a_wait_read_failed", { error: event.name })
+          if (event === null) finish()
+          else if ("task" in event) latest = event.task
+        },
+        look,
+      )
+      if (over) stop()
+    })
   }
 
   async function cancel(id: string): Promise<Task> {
@@ -644,7 +798,17 @@ export function createA2aDoor(options: DoorOptions) {
     if (waiting) {
       if (waiting.became)
         return presentAs(await cancel(waiting.became), waiting)
-      if (waiting.canceled || waiting.waits === "session")
+      // A start under way cannot be taken back, so nothing says it was.
+      if (waiting.busy)
+        throw a2aError(
+          "TASK_NOT_CANCELABLE",
+          "The task is being started now: cancel it once it has started.",
+        )
+      if (
+        waiting.canceled ||
+        waiting.waits === "session" ||
+        waiting.waits === "sent"
+      )
         throw a2aError("TASK_NOT_CANCELABLE")
       waiting.canceled = true
       return heldTask(waiting)
@@ -697,55 +861,83 @@ export function createA2aDoor(options: DoorOptions) {
       (after === undefined || Date.parse(task.status.timestamp ?? "") >= after)
     const newestFirst = (a: Task, b: Task) =>
       (b.status.timestamp ?? "").localeCompare(a.status.timestamp ?? "")
-    const token = p.pageToken ? Number(p.pageToken) : undefined
-    if (token !== undefined && !Number.isSafeInteger(token))
-      throw invalidParams("Unknown pageToken.")
+    // A token says where the next page starts: among the held tasks (h),
+    // in a context's turns (t), or among the sessions (s).
+    const token = /^([hst])([0-9]{1,15})$/.exec(p.pageToken ?? "")
+    if (p.pageToken && !token) throw invalidParams("Unknown pageToken.")
+    const at = (kind: string) =>
+      token?.[1] === kind ? Number(token[2]) : undefined
     const unstarted = held.waiting().map(heldTask)
 
+    /** The held tasks a page begins with; none once past them. */
+    const heldPage = (own: Task[]) => {
+      const from = token && token[1] !== "h" ? own.length : (at("h") ?? 0)
+      const page = own.slice(from, from + pageSize)
+      const next =
+        from + page.length < own.length ? `h${from + page.length}` : ""
+      return { page, next }
+    }
+
     let tasks: Task[]
-    let next = ""
+    let next: string
     let total: number
     if (p.contextId !== undefined) {
-      const own = unstarted.filter((t) => t.contextId === p.contextId)
+      const own = unstarted
+        .filter((t) => t.contextId === p.contextId)
+        .filter(wanted)
       // A stand-in with no session yet has only its held task.
       const none =
         p.contextId.startsWith(NEW_CONTEXT) &&
         !held.ofContext(p.contextId)?.became
-      const turns = none ? [] : await sessionTasks(sessionOf(p.contextId))
-      // The token is the start of the last turn given.
-      const all = [...own, ...turns].filter(wanted)
-      total = all.length
-      const from =
-        token === undefined
-          ? 0
-          : all.findIndex((t) => (parseTaskId(t.id)?.start ?? Infinity) < token)
-      tasks = from < 0 ? [] : all.slice(from, from + pageSize)
-      const last = tasks.at(-1)
-      if (last && from + pageSize < all.length)
-        next = String(parseTaskId(last.id)?.start ?? "")
+      const turns = none
+        ? []
+        : (await sessionTasks(sessionOf(p.contextId))).filter(wanted)
+      total = own.length + turns.length
+      const first = heldPage(own)
+      tasks = first.page
+      next = first.next
+      if (!next) {
+        const below = at("t") ?? Infinity
+        const rest = turns.filter(
+          (t) => (parseTaskId(t.id)?.start ?? 0) < below,
+        )
+        const page = rest.slice(0, pageSize - tasks.length)
+        tasks = [...tasks, ...page]
+        const last = page.at(-1)
+        if (page.length < rest.length)
+          next = last
+            ? `t${parseTaskId(last.id)!.start}`
+            : // Full of held tasks: the turns come next.
+              `h${own.length}`
+      }
     } else {
       // Across sessions: the latest turn of each, a few sessions a page.
       const { sessions } = await listSessions(backend, 100, false)
-      const offset = token ?? 0
-      tasks = offset === 0 ? unstarted.filter(wanted) : []
-      let index = offset
-      for (
-        ;
-        index < sessions.length &&
-        index - offset < LIST_SESSIONS_READ &&
-        tasks.length < pageSize;
-        index++
-      ) {
-        const session = sessions[index]!.id
-        const reading = await reader.read(session)
-        const turn = turnsOf(reading).at(-1)
-        if (!turn) continue
-        const task = await taskOf(built, session, turn, reading)
-        if (wanted(task)) tasks.push(task)
+      const own = unstarted.filter(wanted)
+      const first = heldPage(own)
+      tasks = first.page
+      next = first.next
+      let index = at("s") ?? 0
+      const from = index
+      if (!next) {
+        for (
+          ;
+          index < sessions.length &&
+          index - from < LIST_SESSIONS_READ &&
+          tasks.length < pageSize;
+          index++
+        ) {
+          const session = sessions[index]!.id
+          const reading = await reader.read(session)
+          const turn = turnsOf(reading).at(-1)
+          if (!turn) continue
+          const task = await taskOf(built, session, turn, reading)
+          if (wanted(task)) tasks.push(task)
+        }
+        if (index < sessions.length) next = `s${index}`
       }
       tasks.sort(newestFirst)
-      if (index < sessions.length) next = String(index)
-      total = sessions.length + unstarted.length
+      total = sessions.length + own.length
     }
     return {
       tasks: tasks.map((t) =>

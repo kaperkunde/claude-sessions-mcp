@@ -123,6 +123,12 @@ function toWebRequest(req: IncomingMessage, path: string): Request {
 }
 
 async function sendWebResponse(res: ServerResponse, response: Response) {
+  // The client left while the answer was made: nothing will close what is
+  // behind a stream unless it is cancelled here.
+  if (res.destroyed) {
+    await response.body?.cancel()
+    return
+  }
   const headers: Record<string, string> = {}
   response.headers.forEach((value, name) => {
     headers[name] = value

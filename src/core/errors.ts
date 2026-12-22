@@ -35,3 +35,24 @@ export class SignedOut extends BackendFailure {
     this.link = link
   }
 }
+
+/** The session a failed start made, or may have made (null: no id known). */
+export type StartedSession = { sessionId: string | null }
+
+const startedSessions = new WeakMap<object, StartedSession>()
+
+/**
+ * Marks what `backend.start` throws once a session may exist, so that the
+ * same request never starts a second one. The error itself is unchanged.
+ */
+export function markStarted<T>(error: T, sessionId: string | null): T {
+  if (typeof error === "object" && error !== null)
+    startedSessions.set(error, { sessionId })
+  return error
+}
+
+export function startedBy(error: unknown): StartedSession | undefined {
+  return typeof error === "object" && error !== null
+    ? startedSessions.get(error)
+    : undefined
+}

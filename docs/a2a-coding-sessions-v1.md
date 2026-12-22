@@ -41,8 +41,10 @@ A started task's `metadata["<URI>"].start` holds what was started:
 `sessionId`, `url`, `title`, `environmentId`, `launchId`, `repos`,
 `connectors`, `listed`, `note`.
 
-The same new message (by `messageId`) sent again starts no second session,
-as long as the service has not restarted.
+The same message sent again (same `messageId`, task, context and content)
+starts no second session and sends nothing twice, as long as the service has
+not restarted. A start that may have made a session is not tried again: the
+answer says to look in `sessions/list`.
 
 ## Prompts
 
@@ -116,8 +118,13 @@ MCP tool of the same job, in camelCase.
 When the service is signed out, a message that would start or continue work
 answers a task in `TASK_STATE_AUTH_REQUIRED`, whose status message says so
 and, when the service has one, gives the address of its sign-in page. Once
-signed in, send any message to that task (its text, or new text) and it
-goes on. Nothing is sent by itself.
+signed in, send any message to that task (its text, or new text), or the
+same message again, and it goes on. Nothing is sent by itself.
+
+That holds for a start and for a message with a `contextId`. A message with
+the `taskId` of a turn, an answer to a prompt included, is not kept: the
+task answers `TASK_STATE_AUTH_REQUIRED` and the message is sent again once
+signed in, when it is checked like any other.
 
 An extension method, or a read with no task to answer, returns error
 `-32603` with `data[0]`: `reason` `SIGN_IN_REQUIRED`, `domain` this URI,
