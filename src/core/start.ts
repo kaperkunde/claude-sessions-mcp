@@ -1,4 +1,5 @@
 import { Refusal } from "./errors.ts"
+import type { StartSpec } from "./types.ts"
 
 /** What start_session checks before anything is sent. */
 
@@ -62,4 +63,39 @@ export function startRepos(
 /** A title from the task: its first words on one line. */
 export function taskTitle(task: string): string {
   return task.replace(/\s+/g, " ").trim().slice(0, 75)
+}
+
+/** A start as a caller asks for it, checked and made ready to send. */
+export function startSpec(asked: {
+  repo: string
+  task: string
+  branch?: string
+  extraRepos?: string[]
+  title?: string
+  connectors?: boolean
+  environmentId?: string
+}): StartSpec {
+  const task = asked.task.trim()
+  const branch = asked.branch ?? "main"
+  checkStart(asked.repo, task, branch)
+  const repos = startRepos(asked.repo, branch, asked.extraRepos ?? [])
+  const { environmentId } = asked
+  if (environmentId !== undefined && !ENVIRONMENT_ID.test(environmentId))
+    throw new StartRefusal("environment_id is an id from list_environments.")
+  return {
+    repos,
+    task,
+    title: asked.title?.trim() || taskTitle(task),
+    connectors: asked.connectors !== false,
+    environmentId,
+  }
+}
+
+/** Refuses anything that is not a GitHub repository. */
+export function checkRepos(repos: string[]): void {
+  for (const r of repos)
+    if (!GITHUB_REPO.test(r))
+      throw new StartRefusal(
+        `repos holds GitHub repositories as owner/name: ${JSON.stringify(r).slice(0, 80)} is not one.`,
+      )
 }

@@ -22,6 +22,7 @@ import {
   pendingAction,
   stateOf,
   summarise,
+  turnSignals,
   typeOf,
 } from "./events.ts"
 import { actionOf, promptOf, prompts } from "./prompts.ts"
@@ -283,6 +284,7 @@ export function subscriptionBackend(deps: SubscriptionDeps): SessionBackend {
         lastEventAt:
           typeof lastEvent === "string" ? clean(lastEvent, 40) : null,
         waiting: waiting(id, session),
+        turns: turnSignals(page.events),
       }
     },
 

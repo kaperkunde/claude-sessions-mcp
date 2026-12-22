@@ -1,11 +1,9 @@
-import type { McpServer } from "@modelcontextprotocol/server"
-
 import {
   subscriptionBackend,
   type SubscriptionDeps,
 } from "./backends/subscription/backend.ts"
 import type { ToolSpec } from "./core/tool.ts"
-import { mcpTools, registerTools as register } from "./mcp/tools.ts"
+import { mcpTools } from "./mcp/tools.ts"
 
 /** This service's tools: the MCP tools over the subscription backend. */
 
@@ -21,18 +19,12 @@ export { defaultEnvironment, timeOf } from "./backends/subscription/views.ts"
 export { MESSAGE_SCAN_PAGES, POLL_PAGE } from "./core/rules.ts"
 export { runTool } from "./mcp/tools.ts"
 
-export type ToolDeps = SubscriptionDeps & {
-  /**
-   * The prompts answered so far, shared by every MCP request (each makes
-   * its own tool set): main.ts and http.ts hand in one Set.
-   */
-  answered?: Set<string>
-}
+export type ToolDeps = SubscriptionDeps
 
+/**
+ * The tools over one backend. What it remembers (side questions, prompts
+ * answered) lives as long as the answer, so a server builds them once.
+ */
 export function toolSpecs(deps: ToolDeps): ToolSpec[] {
-  return mcpTools(subscriptionBackend(deps), deps.answered)
-}
-
-export function registerTools(server: McpServer, deps: ToolDeps) {
-  register(server, toolSpecs(deps), deps.logger)
+  return mcpTools(subscriptionBackend(deps))
 }

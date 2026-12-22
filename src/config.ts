@@ -19,6 +19,11 @@ export type Config = {
   authToken?: string
   /** Host header values accepted besides loopback. */
   allowedHosts: string[]
+  /**
+   * The A2A address the agent card names, for a service behind a proxy.
+   * Unset, it is built from the request's (checked) Host, over http.
+   */
+  a2aUrl?: string
 }
 
 export class ConfigError extends Error {
@@ -55,6 +60,15 @@ export function loadConfig(env: Env = process.env): Config {
     throw new ConfigError("MCP_PATH is a path such as /mcp.")
   }
 
+  if (path === "/a2a") {
+    throw new ConfigError("MCP_PATH is not /a2a: the A2A door is there.")
+  }
+
+  const a2aUrl = trimmed(env, "A2A_URL")
+  if (a2aUrl !== undefined && !/^https?:\/\/[^\s?#@]+\/a2a$/.test(a2aUrl)) {
+    throw new ConfigError("A2A_URL is an http(s) address that ends in /a2a.")
+  }
+
   const authToken = trimmed(env, "MCP_AUTH_TOKEN")
   if (authToken !== undefined && authToken.length < 16) {
     throw new ConfigError("MCP_AUTH_TOKEN is at least 16 characters.")
@@ -89,5 +103,6 @@ export function loadConfig(env: Env = process.env): Config {
     path,
     authToken,
     allowedHosts,
+    a2aUrl,
   }
 }

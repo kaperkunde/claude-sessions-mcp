@@ -1,4 +1,4 @@
-import { Refusal } from "../../core/errors.ts"
+import { markStarted, Refusal } from "../../core/errors.ts"
 import type { Started, StartSpec } from "../../core/types.ts"
 import { RenewalError, SignedOut } from "../../credentials.ts"
 import type { Logger } from "../../log.ts"
@@ -22,9 +22,44 @@ import {
 const FIND_SESSION_MS = 20_000
 const FIND_SESSION_POLL_MS = 2_000
 
+type StartDeps = Clocked & { logger: Logger; started?: StartedLog }
+
+/** The session a start has made, or may have made, so far. */
+type Made = { session?: { sessionId: string | null } }
+
+/**
+ * Whether a request that failed may have made its session all the same: no
+ * answer, a server's error or a time-out. A refusal made nothing, nor does
+ * a sign-in that failed, which stops a request before it is taken.
+ */
+function mayHaveStarted(error: unknown): boolean {
+  if (error instanceof SignedOut || error instanceof RenewalError) return false
+  if (!(error instanceof ApiError)) return true
+  return (
+    error.status === 200 ||
+    error.status === 0 ||
+    error.status >= 500 ||
+    error.status === 408
+  )
+}
+
 export async function startSession(
-  deps: Clocked & { logger: Logger; started?: StartedLog },
+  deps: StartDeps,
   spec: StartSpec,
+): Promise<Started> {
+  const made: Made = {}
+  try {
+    return await start(deps, spec, made)
+  } catch (error) {
+    if (made.session) markStarted(error, made.session.sessionId)
+    throw error
+  }
+}
+
+async function start(
+  deps: StartDeps,
+  spec: StartSpec,
+  made: Made,
 ): Promise<Started> {
   const { api, now, sleep, logger, started } = deps
   const { repos, task, title } = spec
@@ -52,12 +87,18 @@ export async function startSession(
   let routineId: string | null = null
   let named: { id: string; displayName: string; url: string }[] = []
   if (!withConnectors) {
-    sessionId = await api.createSession({
-      title,
-      repos,
-      task,
-      environmentId,
-    })
+    try {
+      sessionId = await api.createSession({
+        title,
+        repos,
+        task,
+        environmentId,
+      })
+    } catch (error) {
+      if (mayHaveStarted(error)) made.session = { sessionId: null }
+      throw error
+    }
+    made.session = { sessionId }
   } else {
     // The account's connectors, named so the routine attaches them. A
     // failure here is not a failure to start: the server then attaches
@@ -89,15 +130,17 @@ export async function startSession(
     routineId = madeId
     try {
       sessionId = await api.runRoutine(madeId)
+      made.session = { sessionId }
     } catch (error) {
-      const mayHaveStarted =
+      if (mayHaveStarted(error)) made.session = { sessionId: null }
+      const unsure =
         error instanceof ApiError &&
         (error.status === 0 || error.status >= 500 || error.status === 408)
       // A refusal started nothing; the routine stays, poke-only and off.
       if (error instanceof ApiError)
         throw new ApiError(
           error.status,
-          mayHaveStarted
+          unsure
             ? `${error.message} (Its routine is ${madeId}.)`
             : `${error.message} The routine ${madeId} was made but did not run, so no session started.`,
         )
@@ -115,6 +158,7 @@ export async function startSession(
       }
       if (sessionId !== null || now() >= deadline) break
     }
+    made.session = { sessionId }
     // Done: shown as such. Never deleted, which would delete the session.
     try {
       await api.disableRoutine(madeId)

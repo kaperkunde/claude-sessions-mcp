@@ -6,11 +6,11 @@ import { describe, expect, it } from "vitest"
 const SRC = join(import.meta.dirname, "..", "..", "src")
 
 /**
- * The shared part (core/ and mcp/) is to serve any backend: it takes
+ * The shared part (core/, mcp/ and a2a/) is to serve any backend: it takes
  * nothing from a backend, from the CLI, from the sign-in or from the
  * network.
  */
-describe.each(["core", "mcp"])("src/%s", (folder) => {
+describe.each(["core", "mcp", "a2a"])("src/%s", (folder) => {
   it("imports only itself, the other shared folder and the log", () => {
     const outside: string[] = []
     for (const file of readdirSync(join(SRC, folder))) {

@@ -78,10 +78,19 @@ describe("egress", () => {
     expect(http).not.toMatch(/\b(?:request|get)\s*\(/)
   })
 
+  const A2A_NAMES =
+    /"(?:a2a-protocol\.org"|type\.googleapis\.com\/google\.rpc\.)/g
+
   it("names hosts only in src/egress.ts", () => {
     const hostLike = /["'`][a-z0-9.-]+\.(?:com|net|org|io|ai|dev)\b/i
     const offenders = sources()
       .filter(({ file }) => file !== "egress.ts")
+      // Names A2A's errors carry, never dialled.
+      .map(({ file, text }) => ({
+        file,
+        text:
+          file === "a2a/errors.ts" ? text.replace(A2A_NAMES, '"name') : text,
+      }))
       .filter(({ text }) => hostLike.test(text))
       .map(({ file }) => file)
     expect(offenders).toEqual([])
