@@ -1,6 +1,6 @@
 import { ApiError, ROUTINE_MARK, type SessionsApi } from "./api.ts"
-import { RenewalError, SignedOut } from "./credentials.ts"
-import type { Logger } from "./log.ts"
+import { RenewalError, SignedOut } from "../../credentials.ts"
+import type { Logger } from "../../log.ts"
 import type { StartedLog } from "./started.ts"
 
 /**

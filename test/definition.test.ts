@@ -16,7 +16,10 @@ const ROOT = join(import.meta.dirname, "..")
 const yaml = readFileSync(join(ROOT, "docs", "pcp-service.yaml"), "utf8")
 const config = readFileSync(join(ROOT, "src", "config.ts"), "utf8")
 const dockerfile = readFileSync(join(ROOT, "Dockerfile"), "utf8")
-const tools = readFileSync(join(ROOT, "src", "tools.ts"), "utf8")
+const tools = readFileSync(
+  join(ROOT, "src", "backends", "subscription", "sign-in-tools.ts"),
+  "utf8",
+)
 const defaults = loadConfig({ MCP_AUTH: "off" })
 
 describe("the PCP service definition", () => {

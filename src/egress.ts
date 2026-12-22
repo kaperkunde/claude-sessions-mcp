@@ -1,3 +1,4 @@
+import { BackendFailure } from "./core/errors.ts"
 import { Agent, request as httpsRequest } from "node:https"
 
 /**
@@ -75,8 +76,9 @@ const PATHS: Record<HostKey, RegExp> = {
   auth: /^\/v1\/oauth\/token$/,
 }
 
-export class EgressError extends Error {
+export class EgressError extends BackendFailure {
   override name = "EgressError"
+  override readonly event = "tool_egress_error"
 }
 
 /** Whether a path may be sent to that host. */

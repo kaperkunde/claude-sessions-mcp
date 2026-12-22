@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- a body read as untrusted JSON, checked by hand */
 import { describe, expect, it } from "vitest"
 
-import { connectorUuid } from "../src/api.ts"
+import { connectorUuid } from "../src/backends/subscription/api.ts"
 import { REFRESH_MARGIN_MS } from "../src/credentials.ts"
 import { EgressError } from "../src/egress.ts"
 import { defaultEnvironment } from "../src/tools.ts"

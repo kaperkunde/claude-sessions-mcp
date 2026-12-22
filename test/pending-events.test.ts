@@ -2,7 +2,10 @@
 import { describe, expect, it } from "vitest"
 
 import { EgressError } from "../src/egress.ts"
-import { pendingFromEvents, summarise } from "../src/events.ts"
+import {
+  pendingFromEvents,
+  summarise,
+} from "../src/backends/subscription/events.ts"
 import type { FakeAnthropic } from "./fake-api.ts"
 import { setup } from "./helpers.ts"
 

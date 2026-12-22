@@ -14,7 +14,7 @@ import {
 const SRC = join(import.meta.dirname, "..", "src")
 
 function sources(): { file: string; text: string }[] {
-  return readdirSync(SRC)
+  return readdirSync(SRC, { recursive: true, encoding: "utf8" })
     .filter((file) => file.endsWith(".ts"))
     .map((file) => ({ file, text: readFileSync(join(SRC, file), "utf8") }))
 }

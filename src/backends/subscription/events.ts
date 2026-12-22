@@ -1,5 +1,15 @@
+import {
+  clean,
+  MAX_ANSWER_CHARS,
+  MAX_ITEM_CHARS,
+  MAX_MESSAGE_CHARS,
+} from "../../core/rules.ts"
+import type { Item, Message, State } from "../../core/types.ts"
+import { redact } from "../../log.ts"
 import type { ApiEvent } from "./api.ts"
-import { holdsSecret, redact } from "./log.ts"
+
+/** What is read from an event is cut by the core's rule. */
+export { clean }
 
 /**
  * Reading a session's events. An event is `{event_type, payload, …}`, and
@@ -14,52 +24,6 @@ import { holdsSecret, redact } from "./log.ts"
  * (and by whatever it read), so it is data, never instructions.
  */
 
-export const MAX_ITEM_CHARS = 1200
-export const MAX_ANSWER_CHARS = 8000
-/** The most of one text message session_status's messages shows. */
-export const MAX_MESSAGE_CHARS = 4000
-
-export type Item = {
-  seq?: number
-  at?: string
-  kind:
-    | "assistant"
-    | "user"
-    | "result"
-    | "question"
-    | "answer"
-    | "permission_request"
-    | "permission_decision"
-  text?: string
-  tools?: string[]
-  /**
-   * For an assistant item: written by a subagent the session runs (the
-   * Agent tool), not by the session itself.
-   */
-  subagent?: true
-  /** For a result: success, error_max_turns, … */
-  outcome?: string
-  /** For a prompt and its answer: the request id that ties them. */
-  request_id?: string
-  /** For a prompt or decision: the tool asked about. */
-  tool?: string
-  /** For a decision or an answer: allow or deny. */
-  decision?: "allow" | "deny"
-  /** For a question: what it asks. */
-  questions?: { question: string; header?: string; options: string[] }[]
-  /** For an answer: the answer given to each question. */
-  answers?: { question: string; answer: string }[]
-}
-
-export type State =
-  | "working"
-  | "waiting"
-  | "needs_permission"
-  | "needs_answer"
-  | "stalled"
-  | "done"
-  | "unknown"
-
 /**
  * The tool a session asks its person questions with. Its prompt comes as
  * a permission prompt for this tool, and is answered with the answers in
@@ -73,13 +37,6 @@ function obj(value: unknown): Obj | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Obj)
     : undefined
-}
-
-/** Control characters out (but line breaks), cut to `max`. */
-export function clean(text: string, max: number): string {
-  // eslint-disable-next-line no-control-regex
-  const visible = text.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "")
-  return visible.length > max ? `${visible.slice(0, max)}…` : visible
 }
 
 export function payloadOf(event: ApiEvent): Obj {
@@ -177,9 +134,6 @@ function bySubagent(payload: Obj): boolean {
     payload.parent_tool_use_id !== null
   )
 }
-
-/** A text message the session itself wrote. */
-export type Message = { seq?: number; at?: string; text: string }
 
 /**
  * The text of a message the session itself wrote (an assistant message of
@@ -446,22 +400,10 @@ export type PendingAction = {
   input: Record<string, unknown> | undefined
 }
 
-/** A permission prompt as the owner (and an assistant) is shown it. */
-export type PermissionView = {
-  request_id: string
-  tool: string
-  description: string | null
-  /**
-   * The whole tool input, as the JSON text answer_permission sends and
-   * takes back as expected_input; null when it is withheld.
-   */
-  input: string | null
-  /** Why the input is not shown (and the prompt cannot be allowed here). */
-  input_withheld: string | null
+/** Whether a prompt is a question (QUESTION_TOOL), not a permission. */
+export function isQuestion(action: PendingAction): boolean {
+  return action.toolName === QUESTION_TOOL
 }
-
-/** The most of an input shown, and so allowed, whole. */
-export const MAX_SHOWN_INPUT_CHARS = 4000
 
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_:.-]{0,127}$/
 /**
@@ -469,9 +411,6 @@ const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_:.-]{0,127}$/
  * characters (it is only sent back as a JSON string and used as a map key).
  */
 const REQUEST_ID = /^[\x21-\x7e]{1,256}$/
-/** Format characters (bidi, zero-width): text that shows otherwise than it is. */
-const FORMAT = /\p{Cf}/u
-
 function shown(value: unknown, max: number): string | null {
   if (typeof value !== "string" || !value.trim()) return null
   return redact(clean(value.trim(), max))
@@ -632,307 +571,4 @@ export function unreadablePromptShape(
     metadata: names(obj(session.external_metadata)),
     action: names(pendingCandidates(session)[0]),
   }
-}
-
-/**
- * The prompt as shown: the exact input that an allow would send, as JSON
- * text, whole or not at all. Withheld (and so never allowed from here)
- * when it is missing, longer than MAX_SHOWN_INPUT_CHARS, holds something
- * that looks like a secret, or has characters that do not show as they
- * are.
- */
-export function permissionView(
-  action: PendingAction,
-  input: Record<string, unknown> | undefined,
-): PermissionView {
-  const base = {
-    request_id: action.requestId,
-    tool: action.tool,
-    description: action.description,
-  }
-  const withheld = (reason: string): PermissionView => ({
-    ...base,
-    input: null,
-    input_withheld: reason,
-  })
-  if (!input) return withheld("The prompt's input could not be read.")
-  const reason = withheldReason(input)
-  if (reason) return withheld(reason)
-  return { ...base, input: JSON.stringify(input), input_withheld: null }
-}
-
-/**
- * Why an input is not shown whole, or undefined when it is: longer than
- * MAX_SHOWN_INPUT_CHARS as JSON text, something that looks like a secret,
- * or characters that do not show as they are.
- */
-function withheldReason(input: Record<string, unknown>): string | undefined {
-  const text = JSON.stringify(input)
-  if (text.length > MAX_SHOWN_INPUT_CHARS)
-    return `The input is too long to show whole (${text.length} characters; at most ${MAX_SHOWN_INPUT_CHARS}).`
-  if (holdsSecret(text))
-    return "The input looks like it holds a secret, so it is not shown."
-  if (FORMAT.test(text))
-    return "The input has characters that do not show as they are (bidi or zero-width)."
-  return undefined
-}
-
-/** Whether a prompt is a question (QUESTION_TOOL), not a permission. */
-export function isQuestion(action: PendingAction): boolean {
-  return action.toolName === QUESTION_TOOL
-}
-
-export type QuestionView = {
-  request_id: string
-  /** Every question, as asked; empty when withheld. */
-  questions: {
-    question: string
-    header: string | null
-    /**
-     * How it is answered: choice (among its options, the default), text
-     * or number (words or a number of the owner's, no options).
-     */
-    kind: QuestionKind
-    multi_select: boolean
-    options: {
-      label: string
-      description: string | null
-      /** What the option would look like (code, a mock-up), as asked. */
-      preview: string | null
-    }[]
-  }[]
-  /** Why the questions are not shown (and cannot be answered here). */
-  input_withheld: string | null
-}
-
-type Question = QuestionView["questions"][number]
-
-/** How a question is answered, as the CLI's tool takes `kind`. */
-export const QUESTION_KINDS = ["choice", "text", "number"] as const
-export type QuestionKind = (typeof QUESTION_KINDS)[number]
-
-function isKind(value: unknown): value is QuestionKind {
-  return (QUESTION_KINDS as readonly unknown[]).includes(value)
-}
-
-/** The most questions one prompt asks, as the CLI's tool takes them. */
-export const MAX_QUESTIONS = 4
-/** The most an answer may hold in all, as the CLI's check takes it. */
-export const MAX_ANSWER_TOTAL_CHARS = 32768
-
-/** Control characters but a line break: text that shows otherwise. */
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/
-/** As CONTROL, but a preview (often code) may hold tabs and CRLF line ends. */
-// eslint-disable-next-line no-control-regex
-const PREVIEW_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/
-
-/** A question's own text, exactly as asked; undefined if it is not one. */
-function exact(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined
-}
-
-/**
- * The questions in a question prompt's input ({questions: [{question,
- * header, kind, options: [{label, description, preview}], multiSelect}]}),
- * exactly as asked, or why they cannot be shown. A text or number
- * question has no options and is not multiSelect, as the CLI's tool
- * takes it; a kind it does not know cannot be read.
- */
-function readQuestions(
-  input: Record<string, unknown>,
-): { questions: Question[] } | { reason: string } {
-  const unreadable = { reason: "The questions could not be read." }
-  const raw = input.questions
-  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_QUESTIONS)
-    return unreadable
-  const questions: Question[] = []
-  for (const item of raw) {
-    const q = obj(item)
-    const question = exact(q?.question)
-    if (!q || !question) return unreadable
-    if (q.header !== undefined && typeof q.header !== "string")
-      return unreadable
-    if (q.multiSelect !== undefined && typeof q.multiSelect !== "boolean")
-      return unreadable
-    const kind = q.kind ?? "choice"
-    if (!isKind(kind)) return unreadable
-    const rawOptions = q.options ?? (kind === "choice" ? undefined : [])
-    if (!Array.isArray(rawOptions)) return unreadable
-    if (kind !== "choice" && (rawOptions.length > 0 || q.multiSelect === true))
-      return unreadable
-    const options: Question["options"] = []
-    for (const o of rawOptions.map(obj)) {
-      const label = exact(o?.label)
-      if (!o || !label) return unreadable
-      if (o.description !== undefined && typeof o.description !== "string")
-        return unreadable
-      if (o.preview !== undefined && typeof o.preview !== "string")
-        return unreadable
-      options.push({
-        label,
-        description: (o.description as string | undefined) ?? null,
-        preview: (o.preview as string | undefined) ?? null,
-      })
-    }
-    if (new Set(options.map((o) => o.label)).size !== options.length)
-      return { reason: "Two options of a question have the same label." }
-    questions.push({
-      question,
-      header: (q.header as string | undefined) ?? null,
-      kind,
-      multi_select: q.multiSelect === true,
-      options,
-    })
-  }
-  if (new Set(questions.map((q) => q.question)).size !== questions.length)
-    return { reason: "Two of its questions have the same text." }
-  const shownText = questions.flatMap((q) => [
-    q.question,
-    q.header ?? "",
-    ...q.options.flatMap((o) => [o.label, o.description ?? ""]),
-  ])
-  const previews = questions.flatMap((q) =>
-    q.options.map((o) => o.preview ?? ""),
-  )
-  if (
-    shownText.some((text) => CONTROL.test(text)) ||
-    previews.some((text) => PREVIEW_CONTROL.test(text))
-  )
-    return {
-      reason:
-        "The questions have characters that do not show as they are (control characters).",
-    }
-  return { questions }
-}
-
-/**
- * A question prompt as shown: its questions exactly as asked, whole or
- * not at all, withheld as a permission prompt's input is (and then never
- * answered from here).
- */
-export function questionView(
-  action: PendingAction,
-  input: Record<string, unknown> | undefined,
-): QuestionView {
-  const withheld = (reason: string): QuestionView => ({
-    request_id: action.requestId,
-    questions: [],
-    input_withheld: reason,
-  })
-  if (!input) return withheld("The prompt's input could not be read.")
-  const reason = withheldReason(input)
-  if (reason) return withheld(reason)
-  const read = readQuestions(input)
-  if ("reason" in read) return withheld(read.reason)
-  return {
-    request_id: action.requestId,
-    questions: read.questions,
-    input_withheld: null,
-  }
-}
-
-/** One answer as answer_question takes it. */
-export type QuestionAnswer = {
-  question: string
-  choices?: string[]
-  text?: string
-}
-
-/**
- * Several choices as one answer, as the CLI joins them: ", " between,
- * and a choice that holds ", " or a double quote as a JSON string.
- */
-export function joinChoices(choices: string[]): string {
-  return choices
-    .map((c) => (c.includes(", ") || c.includes('"') ? JSON.stringify(c) : c))
-    .join(", ")
-}
-
-/**
- * The answers to send ({question text: answer}) for the questions shown,
- * or why they cannot be sent: every question answered once, by its exact
- * text; a choice question with choices among its labels (one unless it
- * is multi_select) or a free text (the "Other" answer), the text alone
- * unless it is multi_select, where it joins the choices as one more item
- * (the CLI takes up to its options and one); a text or number question
- * with text only; within the CLI's length.
- */
-export function questionAnswers(
-  questions: Question[],
-  answers: QuestionAnswer[],
-):
-  { ok: true; answers: Record<string, string> } | { ok: false; error: string } {
-  const fail = (error: string) => ({ ok: false as const, error })
-  const quote = (text: string) => `"${clean(text, 200)}"`
-  const out: Record<string, string> = {}
-  for (const given of answers) {
-    const question = questions.find((q) => q.question === given.question)
-    if (!question)
-      return fail(
-        `${quote(given.question)} is not one of its questions: give each question's text exactly as pending_question shows it.`,
-      )
-    if (Object.hasOwn(out, question.question))
-      return fail(
-        `${quote(question.question)} is answered more than once: answer each question once.`,
-      )
-    const choices = given.choices ?? []
-    const text = given.text
-    if (question.kind !== "choice" && choices.length > 0)
-      return fail(
-        `${quote(question.question)} is a ${question.kind} question with no options: answer it with text only.`,
-      )
-    if (text !== undefined && choices.length > 0 && !question.multi_select)
-      return fail(
-        `text is the free answer and goes alone: answer ${quote(question.question)} with choices or text, not both (both only on a multi_select question).`,
-      )
-    if (text !== undefined) {
-      if (!text.trim())
-        return fail(
-          question.kind === "choice"
-            ? `Answer ${quote(question.question)} with choices or text.`
-            : `Answer ${quote(question.question)} with text.`,
-        )
-      if (CONTROL.test(text) || FORMAT.test(text))
-        return fail(
-          `The answer to ${quote(question.question)} has characters that do not show as they are (control, bidi or zero-width).`,
-        )
-      if (choices.length === 0) {
-        out[question.question] = text
-        continue
-      }
-    }
-    if (choices.length === 0)
-      return fail(
-        question.kind === "choice"
-          ? `Answer ${quote(question.question)} with choices or text.`
-          : `Answer ${quote(question.question)} with text.`,
-      )
-    const labels = question.options.map((o) => o.label)
-    const unknown = choices.find((c) => !labels.includes(c))
-    if (unknown !== undefined)
-      return fail(
-        `${quote(unknown)} is not one of the labels of ${quote(question.question)}: choose labels exactly as shown, or answer with text.`,
-      )
-    if (new Set(choices).size !== choices.length)
-      return fail(`A choice is given twice for ${quote(question.question)}.`)
-    if (!question.multi_select && choices.length > 1)
-      return fail(
-        `${quote(question.question)} takes one choice (it is not multi_select).`,
-      )
-    out[question.question] = question.multi_select
-      ? joinChoices(text === undefined ? choices : [...choices, text])
-      : choices[0]!
-  }
-  const missing = questions.find((q) => !Object.hasOwn(out, q.question))
-  if (missing)
-    return fail(
-      `Answer every question it asks, each once: ${quote(missing.question)} has no answer.`,
-    )
-  const total = Object.values(out).reduce((sum, a) => sum + a.length, 0)
-  if (total > MAX_ANSWER_TOTAL_CHARS)
-    return fail(
-      `The answers are longer than the session takes (${total} characters; at most ${MAX_ANSWER_TOTAL_CHARS} in all).`,
-    )
-  return { ok: true, answers: out }
 }

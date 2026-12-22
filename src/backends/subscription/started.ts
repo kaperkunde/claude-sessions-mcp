@@ -12,7 +12,7 @@ import { randomBytes } from "node:crypto"
 import { join } from "node:path"
 
 import { ROUTINE_ID } from "./api.ts"
-import type { Logger } from "./log.ts"
+import type { Logger } from "../../log.ts"
 
 /**
  * The sessions start_session made: `{routine_id, session_id, created_at}`

@@ -11,6 +11,7 @@ import {
 } from "node:fs"
 import { join } from "node:path"
 
+import { BackendFailure } from "./core/errors.ts"
 import type { Transport } from "./egress.ts"
 import type { Logger } from "./log.ts"
 import type { Serial } from "./serial.ts"
@@ -56,13 +57,15 @@ export type Account = {
 }
 
 /** Not signed in, or the sign-in is gone: the owner signs in again. */
-export class SignedOut extends Error {
+export class SignedOut extends BackendFailure {
   override name = "SignedOut"
+  override readonly event = "signed_out"
 }
 
 /** The token address refused or failed, for another reason. */
-export class RenewalError extends Error {
+export class RenewalError extends BackendFailure {
   override name = "RenewalError"
+  override readonly event = "tool_egress_error"
 }
 
 export const CREDENTIALS_FILE = ".credentials.json"

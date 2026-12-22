@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- answers read as untrusted JSON */
 import { describe, expect, it } from "vitest"
 
-import { pendingAction, stateOf } from "../src/events.ts"
+import { pendingAction, stateOf } from "../src/backends/subscription/events.ts"
 import { errorText, setup } from "./helpers.ts"
 
 /**

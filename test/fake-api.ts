@@ -8,7 +8,7 @@ import {
   MCP_SERVERS_BETA,
   TRIGGERS_BETA,
   USAGE_BETA,
-} from "../src/api.ts"
+} from "../src/backends/subscription/api.ts"
 import { CLIENT_ID } from "../src/credentials.ts"
 import type {
   IncomingResponse,
