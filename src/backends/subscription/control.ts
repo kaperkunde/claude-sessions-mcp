@@ -65,17 +65,28 @@ export function controls({ api, now, sleep }: Clocked) {
     return Math.max(1, deadline - now())
   }
 
-  /** The newest event's sequence number, to page forward from. */
+  /**
+   * The newest event's sequence number, to page forward from. Read before
+   * anything is posted, so when it is too slow the refusal says so.
+   */
   async function newestSeq(
     id: string,
     deadline: number,
   ): Promise<string | undefined> {
-    const { events } = await api.events(id, {
-      order: "desc",
-      limit: 1,
-      timeoutMs: left(deadline),
-    })
-    return lastSeq(events)
+    try {
+      const { events } = await api.events(id, {
+        order: "desc",
+        limit: 1,
+        timeoutMs: left(deadline),
+      })
+      return lastSeq(events)
+    } catch (error) {
+      if (error instanceof EgressError)
+        throw new Refusal(
+          "The sessions API did not answer in time when the session's newest event was read, so nothing was sent. Try again; a session with a very long history can be slow to read.",
+        )
+      throw error
+    }
   }
 
   /**
@@ -163,16 +174,7 @@ export function controls({ api, now, sleep }: Clocked) {
     ms: number,
   ) {
     const deadline = now() + ms
-    let after: string | undefined
-    try {
-      after = await newestSeq(id, deadline)
-    } catch (error) {
-      if (error instanceof EgressError)
-        throw new Refusal(
-          "The sessions API did not answer in time when the session's newest event was read, so nothing was sent. Try again; a session with a very long history can be slow to read.",
-        )
-      throw error
-    }
+    const after = await newestSeq(id, deadline)
     const requestId = await postRequest(id, request, deadline)
     const awaited = await awaitResponse(id, requestId, after, deadline)
     return { requestId, response: awaited.response, progress: awaited.progress }

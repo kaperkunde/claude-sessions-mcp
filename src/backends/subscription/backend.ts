@@ -169,12 +169,20 @@ export function subscriptionBackend(deps: SubscriptionDeps): SessionBackend {
     for (;;) {
       for (;;) {
         if (now() >= deadline) return false
-        const page = await api.events(id, {
-          order: "asc",
-          limit: POLL_PAGE,
-          ...(cursor !== undefined ? { cursor } : {}),
-          timeoutMs: left(deadline),
-        })
+        let page
+        try {
+          page = await api.events(id, {
+            order: "asc",
+            limit: POLL_PAGE,
+            ...(cursor !== undefined ? { cursor } : {}),
+            timeoutMs: left(deadline),
+          })
+        } catch (error) {
+          // The command is already in: a read that ran out of the time left
+          // is the wait ending, not a failure of the compaction.
+          if (error instanceof EgressError) return false
+          throw error
+        }
         if (
           page.events.some(
             (e) =>
@@ -204,23 +212,31 @@ export function subscriptionBackend(deps: SubscriptionDeps): SessionBackend {
   ): Promise<{ compacted: boolean | null }> {
     const deadline = now() + COMPACT_ACK_MS
     const after = watch ? await newestSeq(id, deadline) : undefined
-    await api.postEvents(
-      id,
-      [
-        {
-          event_type: "user",
-          payload: {
-            type: "user",
-            uuid: randomUUID(),
-            session_id: id,
-            parent_tool_use_id: null,
-            message: { role: "user", content: command },
+    try {
+      await api.postEvents(
+        id,
+        [
+          {
+            event_type: "user",
+            payload: {
+              type: "user",
+              uuid: randomUUID(),
+              session_id: id,
+              parent_tool_use_id: null,
+              message: { role: "user", content: command },
+            },
           },
-        },
-      ],
-      left(deadline),
-      CLIENT_PLATFORM,
-    )
+        ],
+        left(deadline),
+        CLIENT_PLATFORM,
+      )
+    } catch (error) {
+      if (error instanceof EgressError)
+        throw new Refusal(
+          "The sessions API did not answer in time when the command was sent, so it may have gone in all the same: check session_status before trying again, so it is not run twice.",
+        )
+      throw error
+    }
     return {
       compacted: watch
         ? await awaitCompaction(id, after, left(deadline))
