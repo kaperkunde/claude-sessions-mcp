@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { API_BETA, API_VERSION } from "../src/backends/subscription/api.ts"
+import { EgressError, type OutgoingRequest } from "../src/egress.ts"
 import { COMPACT_ACK_MS, toolSpecs } from "../src/tools.ts"
 import { ORG } from "./fake-api.ts"
 import { errorText, setup } from "./helpers.ts"
@@ -21,6 +22,19 @@ function userPosts(s: ReturnType<typeof setup>) {
   return s.fake.requests.filter(
     (r) => r.method === "POST" && r.path.endsWith("/events"),
   )
+}
+
+/** A setup whose matching requests use up their time and are dropped. */
+function slowSetup(slow: (r: OutgoingRequest) => boolean) {
+  const s: ReturnType<typeof setup> = setup({
+    transport: (fake) => async (r) => {
+      if (!slow(r)) return fake.transport(r)
+      s.clock.advance(r.timeoutMs ?? 45_000)
+      throw new EgressError("api.anthropic.com did not answer in time.")
+    },
+  })
+  s.fake.addSession(ID)
+  return s
 }
 
 describe("compact_session", () => {
@@ -105,6 +119,41 @@ describe("compact_session", () => {
     const waited = s.clock.now() - before
     expect(waited).toBeGreaterThanOrEqual(COMPACT_ACK_MS - 1)
     expect(waited).toBeLessThanOrEqual(COMPACT_ACK_MS + 2000)
+  })
+
+  it("answers compacted: false when a read runs out of the wait", async () => {
+    for (const [tool, args] of [
+      ["compact_session", {}],
+      ["run_command", { command: "/compact" }],
+    ] as const) {
+      const s = slowSetup((r) => r.path.includes("sort_order=asc"))
+      const before = s.clock.now()
+      expect(await s.ok(tool, { session_id: ID, ...args })).toEqual({
+        sent: true,
+        command: "/compact",
+        compacted: false,
+      })
+      expect(userPosts(s)).toHaveLength(1)
+      expect(s.clock.now() - before).toBeLessThanOrEqual(COMPACT_ACK_MS)
+    }
+  })
+
+  it("says nothing was sent when the read before the command is too slow", async () => {
+    const s = slowSetup((r) => r.path.includes("sort_order=desc"))
+    const result = await s.call("compact_session", { session_id: ID })
+    expect(errorText(result)).toMatch(/nothing was sent/)
+    expect(userPosts(s)).toHaveLength(0)
+  })
+
+  it("says the command may have gone in when its POST is not answered", async () => {
+    const s = slowSetup((r) => r.method === "POST")
+    for (const [tool, args] of [
+      ["compact_session", {}],
+      ["run_command", { command: "/clear" }],
+    ] as const) {
+      const result = await s.call(tool, { session_id: ID, ...args })
+      expect(errorText(result)).toMatch(/may have gone in.*session_status/)
+    }
   })
 
   it("is how /compact runs: the same text through send_message does not", async () => {
