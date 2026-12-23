@@ -11,8 +11,10 @@ export type Session = {
   /** `archived`, or anything else the backend says for one that is not. */
   status: string
   updated_at: string | null
-  /** Its (first) GitHub repository, as owner/name. */
+  /** Its first GitHub repository, as owner/name. */
   repo: string | null
+  /** Every GitHub repository attached to it, `repo` first. */
+  repos: string[]
 }
 
 export type ListedSession = Session & {
@@ -22,7 +24,6 @@ export type ListedSession = Session & {
 
 /** One session's record, the fields worth showing. */
 export type SessionDetail = Session & {
-  repos: string[]
   worker_status: string | null
   connection_status: string | null
   environment_id: string | null

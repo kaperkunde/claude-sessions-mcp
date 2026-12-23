@@ -60,6 +60,7 @@ export function fakeHarness(): Harness {
       status: s.archived ? "archived" : "active",
       updated_at: null,
       repo: s.repos[0] ?? null,
+      repos: s.repos,
     }
   }
   function note(id: string, item: Item) {
@@ -112,7 +113,6 @@ export function fakeHarness(): Harness {
       return {
         session: {
           ...view(s),
-          repos: s.repos,
           worker_status: null,
           connection_status: null,
           environment_id: null,
