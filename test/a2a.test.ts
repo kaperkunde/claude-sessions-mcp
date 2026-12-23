@@ -963,6 +963,7 @@ describe("waiting on a turn", () => {
               status: "active",
               updated_at: null,
               repo: null,
+              repos: [],
             },
             state: "working",
             recent,

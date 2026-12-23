@@ -115,7 +115,17 @@ const Session = z.object({
   title: z.string().describe("Its title."),
   status: z.string().describe("active or archived, as the API says."),
   updated_at: z.string().nullable().describe("When it last changed."),
-  repo: z.string().nullable().describe("Its GitHub repository, if it has one."),
+  repo: z
+    .string()
+    .nullable()
+    .describe(
+      "Its first GitHub repository, if it has one; repos has them all.",
+    ),
+  repos: z
+    .array(z.string())
+    .describe(
+      "Every GitHub repository attached to it (cloned, pushable on its branch), owner/name; repo is the first.",
+    ),
 })
 
 const ListedSession = Session.extend({
@@ -239,7 +249,7 @@ export function mcpTools(
     name: "list_sessions",
     title: "Claude Code cloud sessions",
     description:
-      "List the owner's Claude Code cloud sessions (claude.ai/code), newest first: id, title, status, last change and repository, and routine_id for one start_session made (it is started through a routine, which the plain sessions list leaves out; claude.ai/code's own list may not show it either, so open its url from start_session or get_session). Archived ones only with include_archived." +
+      "List the owner's Claude Code cloud sessions (claude.ai/code), newest first: id, title, status, last change and repositories, and routine_id for one start_session made (it is started through a routine, which the plain sessions list leaves out; claude.ai/code's own list may not show it either, so open its url from start_session or get_session). Archived ones only with include_archived." +
       UNTRUSTED,
     input: z.strictObject({
       limit: z
@@ -847,16 +857,11 @@ export function mcpTools(
     name: "get_session",
     title: "One Claude Code session's details",
     description:
-      "Get one Claude Code cloud session's details: title, status, what its worker is doing, repository and branch, model, environment, when it was made and last changed, the summary it wrote at its last turn's end (and when: it is not updated during a turn), its address, and the permission prompt or the questions it waits on, if any. To read what it is doing and saying now, use session_status. The API names no pull requests, so none are given." +
+      "Get one Claude Code cloud session's details: title, status, what its worker is doing, repositories and branch, model, environment, when it was made and last changed, the summary it wrote at its last turn's end (and when: it is not updated during a turn), its address, and the permission prompt or the questions it waits on, if any. To read what it is doing and saying now, use session_status. The API names no pull requests, so none are given." +
       UNTRUSTED,
     input: z.strictObject({ session_id: sessionId }),
     output: z.object({
       session: Session.extend({
-        repos: z
-          .array(z.string())
-          .describe(
-            "Every GitHub repository attached to it (cloned, pushable on its branch), owner/name; repo is the first.",
-          ),
         worker_status: z
           .string()
           .nullable()

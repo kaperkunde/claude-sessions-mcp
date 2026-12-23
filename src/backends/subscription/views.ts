@@ -12,13 +12,14 @@ function str(value: unknown, max = 200): string | null {
 
 /** A session record as the API answers it, cut to the fields shown. */
 export function sessionView(raw: Record<string, unknown>): Session {
-  const repo = sessionRepos(raw)[0] ?? null
+  const repos = sessionRepos(raw)
   return {
     id: str(raw.id, 140) ?? "",
     title: str(raw.title) ?? "Untitled",
     status: str(raw.status ?? raw.session_status, 40) ?? "unknown",
     updated_at: str(raw.updated_at, 40),
-    repo,
+    repo: repos[0] ?? null,
+    repos,
   }
 }
 
@@ -92,7 +93,6 @@ export function sessionDetail(raw: Record<string, unknown>): SessionDetail {
   const id = str(raw.id, 140) ?? ""
   return {
     ...sessionView(raw),
-    repos: sessionRepos(raw),
     worker_status: str(raw.worker_status, 40),
     connection_status: str(raw.connection_status, 40),
     environment_id: str(raw.environment_id, 140),

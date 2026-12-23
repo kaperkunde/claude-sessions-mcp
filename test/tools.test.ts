@@ -96,6 +96,7 @@ describe("the tools", () => {
         status: "active",
         updated_at: "2026-11-18T17:00:00Z",
         repo: "kaperkunde/pcp",
+        repos: ["kaperkunde/pcp"],
         routine_id: null,
       },
     ])
@@ -115,6 +116,28 @@ describe("the tools", () => {
       "anthropic-beta": API_BETA,
       "x-organization-uuid": ORG,
     })
+  })
+
+  it("every view of a session names all its repositories", async () => {
+    const s = setup()
+    const repos = ["kaperkunde/legal", "kaperkunde/pcp", "kaperkunde/kaido"]
+    s.fake.addSession(ID, {
+      config: {
+        sources: repos.map((r) => ({
+          type: "git_repository",
+          url: `https://github.com/${r}`,
+        })),
+      },
+    })
+    const all = { repo: repos[0], repos }
+    expect((await s.ok("list_sessions")).sessions).toEqual([
+      expect.objectContaining(all),
+    ])
+    for (const tool of ["session_status", "get_session"])
+      expect(
+        (await s.ok(tool, { session_id: ID })).session,
+        tool,
+      ).toMatchObject(all)
   })
 
   it("session_status summarises the newest events, without thinking or tool results", async () => {
